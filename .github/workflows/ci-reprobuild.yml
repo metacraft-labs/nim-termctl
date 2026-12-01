@@ -3,8 +3,9 @@ name: CI (reprobuild)
 # Re-plays the project's deterministic dev env through reprobuild on all
 # five target legs. This workflow is deliberately thin: the shared
 # `setup-dev-env` action materialises the environment `repro.nim`
-# declares, and the job then runs `repro build` / `repro test` plus the
-# legacy `just` cross-checks inside it. Tools the build needs belong in
+# declares, and the job then runs `repro build` / `repro test` inside it
+# (plus `just test-windows` on the Windows legs). `just build` / `just test`
+# are those same two repro commands, so there is no `just` cross-check. Tools the build needs belong in
 # `repro.nim`, never here -- see
 # metacraft-dev-guidelines/policies/ci-shared-dev-env.md §1, §2 and §5,
 # and repo-requirements.md §5 for the five-leg requirement.
@@ -35,23 +36,18 @@ jobs:
           - os: linux
             arch: x64
             runner: [self-hosted, linux, x64]
-            just-test: test
           - os: linux
             arch: arm64
             runner: [self-hosted, linux, arm64]
-            just-test: test
           - os: macos
             arch: arm64
             runner: [self-hosted, macos, arm64]
-            just-test: test
           - os: windows
             arch: x64
             runner: [self-hosted, windows, x64]
-            just-test: test-windows
           - os: windows
             arch: arm64
             runner: [self-hosted, windows, arm64]
-            just-test: test-windows
     runs-on: ${{ matrix.runner }}
     env:
       # Windows has no Nix; its declared tools come from the reprobuild
@@ -81,22 +77,19 @@ jobs:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
-      # THE PLAIN-NIM CROSS-CHECK RUNS FIRST, the repro steps after it, and
-      # `repro test` has a step timeout. On Windows `repro test` deadlocked
-      # in RunQuota: one test build was granted the host's whole CPU budget
-      # and an interface extract waited behind it until the 6-hour job limit,
-      # so no test result was reported at all (reprobuild-pm issues/2026-11-
-      # 21-runquota-grants-one-test-build-the-whole-budget-and-an-interface-
-      # extract-waits-behind-it-for-six-hours.md). Run first, the cross-check
-      # reports every suite's result whatever the repro steps then do.
-      - name: just build (cross-check)
-        run: dev-exec just build
-
-      # On Windows the documented lane is `just test-windows`: the shared
-      # suite plus the Windows-only console tests and the control-handler
-      # ownership probes (real console events in isolated children).
-      - name: just test (cross-check)
-        run: dev-exec just ${{ matrix.just-test }}
+      # Windows only: `just test-windows` is the documented Windows lane, the
+      # shared suite plus the Windows-only console tests and the
+      # control-handler ownership probes (real console events in isolated
+      # children), which the graph does not run. It runs BEFORE the repro
+      # steps, which have a step timeout: on Windows `repro test` deadlocked
+      # in RunQuota (one test build was granted the host's whole CPU budget
+      # and an interface extract waited behind it until the 6-hour job
+      # limit), so running this first still reports every suite's result.
+      # On the other legs `just build` / `just test` are `repro build` /
+      # `repro test`, which the steps below run, so there is no cross-check.
+      - name: just test-windows (Windows console lane)
+        if: matrix.os == 'windows'
+        run: dev-exec just test-windows
 
       # `repro test` runs BEFORE `repro build`. On Linux and Windows a
       # `repro test` that follows a `repro build` on the same state aborts
@@ -106,8 +99,8 @@ jobs:
       # and a build after the tests passes.
       #
       # RESTORE THE ORIGINAL ORDER once repro releases carry both fixes:
-      # `repro build`, `repro test`, then the two cross-checks, and no
-      # `timeout-minutes` on `repro test`.
+      # `repro build` then `repro test`, and no `timeout-minutes` on
+      # `repro test`.
       - name: repro test
         timeout-minutes: 90
         run: dev-exec repro test

@@ -34,12 +34,28 @@
 ##   and the EXECUTE halves into ``test`` so ``repro build test`` /
 ##   ``repro test`` materialise the runnable closure.
 ##
-## **Module search path.** This repo has NO ``config.nims`` — the
-## ``Justfile`` supplies ``--path:src --path:tests`` explicitly on every
-## ``nim c``. Every test ``import nim_termctl`` (from ``src/``) and the
-## POSIX tests additionally ``import test_helpers`` (a sibling under
-## ``tests/``), so each BUILD edge passes ``paths = @["src", "tests"]`` to
-## reproduce the ``Justfile``'s ``--path`` set exactly.
+## **Module search path.** The ``Justfile`` supplies ``--path:src
+## --path:tests`` explicitly on every ``nim c``. Every test ``import
+## nim_termctl`` (from ``src/``) and the POSIX tests additionally ``import
+## test_helpers`` (a sibling under ``tests/``), so each BUILD edge passes
+## ``paths = @["src", "tests"]`` to reproduce the ``Justfile``'s ``--path``
+## set exactly.
+##
+## **The test matrix point.** ``just test`` runs ``test-orc``: every test file
+## under ``--mm:orc --threads:on`` in three compile modes, ``-d:release``,
+## ``-d:debug`` and ``-d:danger``. The graph reproduces all three: each test
+## file gets one BUILD + EXECUTE pair per mode (``testProfiles`` below), with
+## its own binary (``build/test-bin/<stem>`` for release, ``<stem>_debug`` and
+## ``<stem>_danger`` for the other two), its own action ids and therefore its
+## own nimcache.
+##
+## **Style gate.** The ``Justfile``'s ``nim-flags`` pass ``--styleCheck:usages
+## --styleCheck:error`` (with ``--skipParentCfg --skipUserCfg``). The engine
+## compile reads the repository-root ``config.nims`` (it does not pass
+## ``--skipParentCfg``), and that file turns the same style gate on for every
+## compile in the checkout, so a style violation fails these BUILD edges as it
+## fails the ``Justfile``'s ``nim c``. ``config.nims`` is therefore an input of
+## every compile.
 ##
 ## **Per-test platform gating.** Each edge is gated at extraction to
 ## mirror the target file's own OS adaptation, so the corpus this host
@@ -68,7 +84,10 @@
 ##       whose ``when not defined(windows): <skip() suite> else: <Win32
 ##       runtime>`` head compiles + runs to exit 0 off Windows (the
 ##       non-Windows arm is a passing ``skip()`` suite — a real unittest
-##       run, exit 0).
+##       run, exit 0); ``test_sixel_encoder`` (pure encoder, no OS gate);
+##       ``test_nimcache_is_worktree_local`` (runs ``nim dump`` against this
+##       checkout to check the ``config.nims`` nimcache layout; its execute
+##       edge declares the files that probe reads and the ``nim`` it runs).
 ##
 ## ``tests/smoke.nim`` is intentionally excluded: it is a stale
 ## README-example stub that references a removed API (``moveToSeq``) and
@@ -151,7 +170,27 @@ const portableTestSpecs: seq[TermctlTestSpec] = @[
   # state read from a worker thread in a private console (Windows).
   TermctlTestSpec(source: "tests/test_termctl_restore_from_any_thread.nim",
     binary: "build/test-bin/test_termctl_restore_from_any_thread"),
+  TermctlTestSpec(source: "tests/test_sixel_encoder.nim",
+    binary: "build/test-bin/test_sixel_encoder"),
+  TermctlTestSpec(source: "tests/test_nimcache_is_worktree_local.nim",
+    binary: "build/test-bin/test_nimcache_is_worktree_local"),
 ]
+
+type
+  TermctlTestProfile = object
+    ## One compile mode of the Justfile's ``test-orc`` (``_matrix orc <mode>
+    ## on``). ``suffix`` keeps each mode's binary, action ids and nimcache
+    ## apart; release keeps the historical unsuffixed names.
+    define: string
+    suffix: string
+
+const testProfiles: seq[TermctlTestProfile] = @[
+  TermctlTestProfile(define: "release", suffix: ""),
+  TermctlTestProfile(define: "debug", suffix: "_debug"),
+  TermctlTestProfile(define: "danger", suffix: "_danger"),
+]
+
+const nimcacheProbeSource = "tests/test_nimcache_is_worktree_local.nim"
 
 const posixOnlyTestSpecs: seq[TermctlTestSpec] = @[
   # These ``import std/posix`` (and ``std/termios``) unconditionally and
@@ -187,7 +226,8 @@ package nim_termctl:
       "clang >=14"
     else:
       "gcc >=12"
-    # The `just` cross-checks run inside this environment on every leg. On
+    # The Justfile's direct recipes (``test-orc``, ``test-windows`` and the
+    # rest of the matrix) run inside this environment on every leg. On
     # Linux and macOS the flake dev shell already supplies both tools; on
     # Windows nothing else does, so they are declared here (as
     # nim-stackable-hooks does). `sh` supplies the bash the Justfile's
@@ -211,14 +251,16 @@ package nim_termctl:
     # test with ``--path:src --path:tests``. The tests ``import
     # nim_termctl`` (src/) and the POSIX tests ``import test_helpers``
     # (tests/), so ``paths = @["src", "tests"]`` reproduces that search
-    # set. ``-d:release`` mirrors the ``Justfile``'s default matrix point
-    # (``--mm:orc -d:release --threads:on``); ``buildNimUnittest.build``
-    # defaults ``threadsOn = true`` and Nim 2.x defaults ``--mm:orc``.
+    # set. Each test file is compiled and run in the three modes of the
+    # ``Justfile``'s ``test-orc`` (``--mm:orc --threads:on`` with
+    # ``-d:release``, ``-d:debug`` and ``-d:danger``; ``testProfiles``);
+    # ``buildNimUnittest.build`` defaults ``threadsOn = true``.
     var testBuildActions: seq[BuildActionDef] = @[]
     var testExecuteActions: seq[BuildActionDef] = @[]
 
-    proc emitTestPair(source, binary: string;
+    proc emitTestPair(source, baseBinary: string; profile: TermctlTestProfile;
                       buildActions, executeActions: var seq[BuildActionDef]) =
+      let binary = baseBinary & profile.suffix
       var lastSlash = -1
       for i in 0 ..< binary.len:
         if binary[i] == '/' or binary[i] == '\\':
@@ -229,35 +271,37 @@ package nim_termctl:
       let edge = buildNimUnittest.build(
         source = source,
         binary = binary,
-        defines = @["release"],
+        defines = @[profile.define],
         paths = @["src", "tests"],
+        mm = "orc",
+        extraInputs = @["config.nims"],
         actionId = "nim_termctl.test_build." & stem)
       when defined(macosx):
         appendRegisteredActionToolIdentityRefs(edge.action.id, ["clang"])
       else:
         appendRegisteredActionToolIdentityRefs(edge.action.id, ["gcc"])
       buildActions.add(edge.action)
-      # ``registerImplicitName = false``: the BUILD edge already owns the
-      # binary basename as its implicit target name; the explicit
-      # ``actionId`` is the execute edge's selector (mirrors the two-edge
-      # shape in reprobuild's / nim-stackable-hooks' ``repro.nim``).
+      let runtimeInputs =
+        if source == nimcacheProbeSource:
+          @["src", "tests", "config.nims", "nim_termctl.nimble"]
+        else: newSeq[string]()
       let executeEdge = edge.testBinary.run(
         actionId = "nim_termctl.test_execute." & stem,
-        registerImplicitName = false)
+        registerImplicitName = false,
+        extraInputs = runtimeInputs)
+      if source == nimcacheProbeSource:
+        appendRegisteredActionToolIdentityRefs(executeEdge.id, ["nim"])
       executeActions.add(executeEdge)
 
-    # Portable tests — always in the graph.
-    for spec in portableTestSpecs:
-      emitTestPair(spec.source, spec.binary,
-        testBuildActions, testExecuteActions)
-
-    # POSIX-only tests — ``import std/posix`` unconditionally, so they
-    # compile/run on Linux + macOS but not Windows. Gated at extraction so
-    # they never enter the graph on a Windows host.
-    when not defined(windows):
-      for spec in posixOnlyTestSpecs:
-        emitTestPair(spec.source, spec.binary,
+    for profile in testProfiles:
+      for spec in portableTestSpecs:
+        emitTestPair(spec.source, spec.binary, profile,
           testBuildActions, testExecuteActions)
+
+      when not defined(windows):
+        for spec in posixOnlyTestSpecs:
+          emitTestPair(spec.source, spec.binary, profile,
+            testBuildActions, testExecuteActions)
 
     discard collect("test", testExecuteActions)
     discard collect("test-builds", testBuildActions)

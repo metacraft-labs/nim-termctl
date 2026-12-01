@@ -40,29 +40,10 @@ jobs:
           path: test-logs/
           retention-days: 30
 
-  test:
-    name: Test (orc/release/threads:on) (${{ join(matrix.runner, '-') }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [[self-hosted, linux, x64], [self-hosted, linux, arm64], [self-hosted, macos, arm64]]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: nix develop --command just test
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-logs-${{ join(matrix.runner, '-') }}
-          path: test-logs/
-          retention-days: 30
-
+  # `just test` is `repro test` (the graph runs every test file in the
+  # release, debug and danger modes), and ci-reprobuild.yml runs it on all
+  # five legs, macOS included; so this workflow has no `just test` job of its
+  # own. The charter matrix below calls `nim` directly, one cell per job.
   charter-matrix:
     name: Charter (${{ matrix.mm }}/${{ matrix.mode }}/threads:${{ matrix.threads }}) (${{ join(matrix.runner, '-') }})
     strategy:
@@ -130,25 +111,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: valgrind-logs
-          path: test-logs/
-          retention-days: 30
-
-  test-macos:
-    name: Test (macOS)
-    runs-on: [self-hosted, macos, arm64]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: nix develop --command just test
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-test-logs
           path: test-logs/
           retention-days: 30
 
