@@ -16,7 +16,9 @@
 import std/[os, base64, strutils]
 
 import ./sixel
-export sixel
+import ./graphics
+import ./capabilities
+export sixel, graphics, capabilities
 
 type
   ImageFormat* = enum
@@ -191,3 +193,148 @@ proc deleteImage*(id: ImageId): string =
   ## Kitty graphics: delete an image by ID. No-op string for protocols
   ## that don't support it (caller should detect via capability flags).
   "\x1b_Ga=d,i=" & $uint32(id) & "\x1b\\"
+
+# ---------------------------------------------------------------------------
+# 7-Tier Capability-Aware Dispatch & Viewport Slicing
+# ---------------------------------------------------------------------------
+
+type
+  ImageCropRect* = object
+    ## Visible viewport clip window in source pixels (0-based).
+    ## `width <= 0` or `height <= 0` means uncropped full image.
+    x*, y*, width*, height*: int
+
+proc drawImageForCaps*(img: Image; caps: TerminalCaps;
+                       placement: ImagePlacement = ImagePlacement();
+                       crop: ImageCropRect = ImageCropRect();
+                       sixelMode: SixelPaletteMode = pmFast666;
+                       label: string = ""): string =
+  ## Dispatch image rendering across the full 7-tier graphics ladder based on
+  ## negotiated `TerminalCaps`. Applies viewport slicing (`crop`) for RGBA
+  ## sources so off-screen pixels are never quantized or emitted.
+  let cols = if placement.cols > 0: placement.cols
+             elif img.width > 0 and caps.cellPxW > 0:
+               max(1, (img.width + caps.cellPxW - 1) div caps.cellPxW)
+             else: 8
+  let rows = if placement.rows > 0: placement.rows
+             elif img.height > 0 and caps.cellPxH > 0:
+               max(1, (img.height + caps.cellPxH - 1) div caps.cellPxH)
+             else: 4
+
+  var effBytes = img.bytes
+  var effW = img.width
+  var effH = img.height
+  if img.format == sfRgba and crop.width > 0 and crop.height > 0 and
+     img.width > 0 and img.height > 0:
+    let x0 = max(0, crop.x)
+    let y0 = max(0, crop.y)
+    let x1 = min(img.width, crop.x + crop.width)
+    let y1 = min(img.height, crop.y + crop.height)
+    if x1 <= x0 or y1 <= y0:
+      return ""
+    effBytes = cropRgba(img.bytes, img.width, img.height,
+                        x0, y0, x1 - x0, y1 - y0)
+    effW = x1 - x0
+    effH = y1 - y0
+
+  let imgId = if uint32(placement.id) != 0'u32: uint32(placement.id) else: 1'u32
+
+  case caps.tier
+  of gtKittyPlaceholder:
+    if img.format == sfRgba and effW > 0 and effH > 0:
+      var opts = defaultKittyUploadOptions(imgId, cols, rows)
+      opts.transport = caps.kittyTransport
+      opts.compressZlib = caps.isRemote
+      opts.passthroughDepth = caps.passthroughDepth
+      let upload = emitKittyPlaceholderUpload(effBytes, effW, effH, opts)
+      let grid = emitKittyPlaceholderGrid(imgId, cols, rows,
+                                          placement.col, placement.row)
+      return upload & grid
+    elif img.format == sfPng:
+      var ctrl = "a=T,U=1,q=2,i=" & $imgId & ",f=100,c=" & $cols &
+                 ",r=" & $rows & ",z=-1,t=d"
+      let b64 = base64.encode(effBytes)
+      var upload = ""
+      var pos = 0
+      while pos < b64.len:
+        let stop = min(pos + KittyChunkBytes, b64.len)
+        let m = if stop >= b64.len: 0 else: 1
+        upload.add "\x1b_G"
+        if pos == 0:
+          upload.add ctrl & ",m=" & $m
+        else:
+          upload.add "m=" & $m
+        upload.add ";" & b64[pos ..< stop] & "\x1b\\"
+        pos = stop
+      if caps.passthroughDepth > 0:
+        upload = wrapDcsTmux(upload, caps.passthroughDepth)
+      let grid = emitKittyPlaceholderGrid(imgId, cols, rows,
+                                          placement.col, placement.row)
+      return upload & grid
+    else:
+      return emitAsciiFallback(cols, rows, label, effW, effH,
+                               placement.col, placement.row)
+  of gtKittyDirect:
+    if img.format == sfRgba and effW > 0 and effH > 0:
+      return emitKittyDirect(effBytes, effW, effH, imgId, cols, rows,
+                             placement.col, placement.row, zIndex = -1,
+                             transport = caps.kittyTransport,
+                             usePng = caps.isRemote,
+                             compressZlib = false,
+                             passthroughDepth = caps.passthroughDepth)
+    elif img.format == sfPng:
+      var body = emitKittyChunked(img, imgId)
+      if caps.passthroughDepth > 0:
+        body = wrapDcsTmux(body, caps.passthroughDepth)
+      return "\x1b[" & $(placement.row + 1) & ";" & $(placement.col + 1) & "H" & body
+    else:
+      return emitAsciiFallback(cols, rows, label, effW, effH,
+                               placement.col, placement.row)
+  of gtSixelNative:
+    if img.format != sfRgba or effW <= 0 or effH <= 0:
+      return emitAsciiFallback(cols, rows, label, effW, effH,
+                               placement.col, placement.row)
+    let strips = encodeSixelStrips(effBytes, effW, effH, mode = sixelMode,
+                                   cellPxH = max(1, caps.sixelCellPxH))
+    result = ""
+    for s in strips:
+      let targetRow = placement.row + s.rowOffset
+      result.add "\x1b[" & $(targetRow + 1) & ";" & $(placement.col + 1) & "H"
+      result.add s.payload
+  of gtITerm2Direct:
+    if img.format == sfRgba and effW > 0 and effH > 0:
+      return emitITerm2Rgba(effBytes, effW, effH, cols, rows,
+                            preserveAspectRatio = false,
+                            anchorCol = placement.col,
+                            anchorRow = placement.row,
+                            passthroughDepth = caps.passthroughDepth)
+    elif img.format in {sfPng, sfJpeg, sfGif}:
+      return emitITerm2Png(effBytes, cols, rows,
+                           preserveAspectRatio = false,
+                           anchorCol = placement.col,
+                           anchorRow = placement.row,
+                           passthroughDepth = caps.passthroughDepth)
+    else:
+      return emitAsciiFallback(cols, rows, label, effW, effH,
+                               placement.col, placement.row)
+  of gtUnicodeOctant:
+    if img.format == sfRgba and effW > 0 and effH > 0:
+      return emitUnicodeOctant(effBytes, effW, effH, cols, rows,
+                               placement.col, placement.row)
+    return emitAsciiFallback(cols, rows, label, effW, effH,
+                             placement.col, placement.row)
+  of gtUnicodeSextant:
+    if img.format == sfRgba and effW > 0 and effH > 0:
+      return emitUnicodeSextant(effBytes, effW, effH, cols, rows,
+                                placement.col, placement.row)
+    return emitAsciiFallback(cols, rows, label, effW, effH,
+                             placement.col, placement.row)
+  of gtUnicodeHalfBlock:
+    if img.format == sfRgba and effW > 0 and effH > 0:
+      return emitUnicodeHalfBlock(effBytes, effW, effH, cols, rows,
+                                  placement.col, placement.row)
+    return emitAsciiFallback(cols, rows, label, effW, effH,
+                             placement.col, placement.row)
+  of gtAsciiFallback:
+    return emitAsciiFallback(cols, rows, label, effW, effH,
+                             placement.col, placement.row)

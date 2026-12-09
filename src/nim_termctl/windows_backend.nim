@@ -582,6 +582,15 @@ proc isTty*(fd: cint): bool {.inline.} = true
 proc rawNeedsRestore*(): bool {.inline.} = gNeedsRestore
 proc rawSavedFd*(): cint {.inline.} = -1
 
+proc terminalPixelSize*(fd: cint = cint(1)):
+    tuple[cols, rows, xpixel, ypixel: int] =
+  ## Windows parity: reports console cell dimensions with 0x0 pixel backing.
+  try:
+    let sz = terminalSize()
+    (cols: sz.cols, rows: sz.rows, xpixel: 0, ypixel: 0)
+  except CatchableError:
+    (cols: 0, rows: 0, xpixel: 0, ypixel: 0)
+
 proc writeStringRaw*(fd: cint; s: string) =
   if s.len == 0: return
   stdout.write s

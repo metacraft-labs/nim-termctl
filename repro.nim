@@ -172,6 +172,8 @@ const portableTestSpecs: seq[TermctlTestSpec] = @[
     binary: "build/test-bin/test_termctl_restore_from_any_thread"),
   TermctlTestSpec(source: "tests/test_sixel_encoder.nim",
     binary: "build/test-bin/test_sixel_encoder"),
+  TermctlTestSpec(source: "tests/test_graphics_protocols.nim",
+    binary: "build/test-bin/test_graphics_protocols"),
   TermctlTestSpec(source: "tests/test_nimcache_is_worktree_local.nim",
     binary: "build/test-bin/test_nimcache_is_worktree_local"),
 ]
@@ -206,6 +208,8 @@ const posixOnlyTestSpecs: seq[TermctlTestSpec] = @[
   # SIGWINCH taken by a worker thread still reaches the self-pipe.
   TermctlTestSpec(source: "tests/test_termctl_sigwinch_any_thread.nim",
     binary: "build/test-bin/test_termctl_sigwinch_any_thread"),
+  TermctlTestSpec(source: "tests/test_graphics_pty_negotiation.nim",
+    binary: "build/test-bin/test_graphics_pty_negotiation"),
 ]
 
 package nim_termctl:

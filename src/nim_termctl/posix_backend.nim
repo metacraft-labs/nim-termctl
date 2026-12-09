@@ -740,6 +740,16 @@ proc terminalSize*(fd: cint = STDOUT_FILENO): tuple[cols, rows: int] =
     raiseOSError("ioctl(TIOCGWINSZ)")
   (cols: int(ws.ws_col), rows: int(ws.ws_row))
 
+proc terminalPixelSize*(fd: cint = STDOUT_FILENO):
+    tuple[cols, rows, xpixel, ypixel: int] =
+  ## Returns `(cols, rows, xpixel, ypixel)` via `ioctl(TIOCGWINSZ)`.
+  ## Returns all zeros on failure (e.g. non-tty fd) without raising.
+  var ws = WinsizeC()
+  if cIoctl(fd, TIOCGWINSZ, addr ws) == -1:
+    return (0, 0, 0, 0)
+  (cols: int(ws.ws_col), rows: int(ws.ws_row),
+   xpixel: int(ws.ws_xpixel), ypixel: int(ws.ws_ypixel))
+
 # ---------------------------------------------------------------------------
 # SIGWINCH self-pipe
 # ---------------------------------------------------------------------------

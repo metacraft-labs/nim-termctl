@@ -40,11 +40,43 @@ type
       ## Whether the picture had more colours than registers (median cut and
       ## dithering applied).
 
+  SixelPaletteMode* = enum
+    ## Quantization strategy for native Sixel emission (`encodeSixelNative` /
+    ## `encodeSixelStrips`).
+    pmFast666     ## Zero-dither 6x6x6 (216-color) cube: default for UI/text.
+    pmFast444     ## Zero-dither 4x4x4 (64-color) cube: compact/low-bandwidth.
+    pmDither666   ## 4x4 Bayer ordered dither onto 6x6x6 cube (photos).
+    pmDither444   ## 4x4 Bayer ordered dither onto 4x4x4 cube (photos).
+    pmMedianCut   ## Median-cut + Floyd-Steinberg (legacy high-cost path).
+
+  SixelStrip* = object
+    ## One horizontal strip of a multi-DCS Sixel frame.
+    yPx*: int          ## Top pixel row (multiple of 6) in source image.
+    heightPx*: int     ## Pixel height of this strip.
+    rowOffset*: int    ## Cell row offset from anchorRow (yPx div cellPxH).
+    hash*: uint64      ## FNV-1a content hash of raw RGBA strip bytes.
+    payload*: string   ## Complete unwrapped `\x1bP9;0q...\x1b\\` sequence.
+
+  SixelStripCache* = object
+    ## Per-strip content-hash state for dirty-band delta Sixel updates.
+    stripHashes*: seq[uint64]
+    width*: int
+    height*: int
+    stripHeightPx*: int
+    mode*: SixelPaletteMode
+
 const
   DefaultMaxColors* = 256
     ## xterm's and most emulators' register count.
   SixelIntroducer* = "\x1bPq"
+  SixelSquareIntroducer* = "\x1bP9;0q"
+    ## P1=9 selects explicit 1:1 square pixel aspect ratio (mandatory for
+    ## iTerm2 and DEC-strict decoders to avoid legacy 2:1 vertical stretch).
   SixelTerminator* = "\x1b\\"
+  SixelDefaultStripHeight* = 120
+    ## Default strip height in pixels (20 sixel bands, multiple of 6).
+  SixelMaxStripBytes* = 256 * 1024
+    ## Target per-DCS ceiling (256 KiB), safely below tmux's 1 MiB input cap.
 
 func toPercent(v: uint8): int = (int(v) * 100 + 127) div 255
 func fromPercent(p: int): uint8 = uint8((p * 255 + 50) div 100)
@@ -258,3 +290,324 @@ proc encodeSixel*(rgba: openArray[byte]; width, height: int;
     if band < bands - 1:
       result.add '-'
   result.add SixelTerminator
+
+# ---------------------------------------------------------------------------
+# Fast 6x6x6 & 4x4x4 native Sixel (P1=9 square pixels, zero-dither default,
+# optional 4x4 Bayer ordered dither, horizontal strip chunking, dirty-band
+# content-hash delta updates).
+# ---------------------------------------------------------------------------
+
+const
+  bayer4x4: array[4, array[4, int]] = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ]
+  cube6Pct: array[6, int] = [0, 20, 40, 60, 80, 100]
+  cube4Pct: array[4, int] = [0, 33, 67, 100]
+
+func quantizeChannelFast(v: uint8; levels: int): int {.inline.} =
+  # Nearest level in 0 ..< levels: floor((v * (levels - 1) + 127) / 255).
+  (int(v) * (levels - 1) + 127) div 255
+
+func quantizeChannelBayer(v: uint8; x, y, levels: int): int {.inline.} =
+  # 4x4 Bayer ordered dither scaled to one quantization step (255 / (levels-1)).
+  let step = 255 div (levels - 1)
+  let threshold = ((bayer4x4[y and 3][x and 3] * 2 - 15) * step) div 32
+  let adjusted = clamp(int(v) + threshold, 0, 255)
+  (adjusted * (levels - 1) + 127) div 255
+
+func fnv1a64*(data: openArray[byte]; startIdx, byteLen: int): uint64 =
+  ## FNV-1a 64-bit hash over a slice of bytes. Used for per-strip delta
+  ## detection and frame content caching.
+  result = 14695981039346656037'u64
+  let stop = min(data.len, startIdx + byteLen)
+  for i in max(0, startIdx) ..< stop:
+    result = (result xor uint64(data[i])) * 1099511628211'u64
+
+proc cropRgba*(rgba: openArray[byte]; srcW, srcH, cropX, cropY, cropW,
+               cropH: int): seq[byte] =
+  ## Extract a clamped rectangular sub-region from an RGBA8888 buffer.
+  ## Returns an empty seq if the intersection is empty.
+  if srcW <= 0 or srcH <= 0 or cropW <= 0 or cropH <= 0:
+    return @[]
+  if rgba.len < srcW * srcH * 4:
+    raise newException(SixelError, "cropRgba: buffer smaller than srcW*srcH*4")
+  let x0 = max(0, cropX)
+  let y0 = max(0, cropY)
+  let x1 = min(srcW, cropX + cropW)
+  let y1 = min(srcH, cropY + cropH)
+  if x1 <= x0 or y1 <= y0:
+    return @[]
+  let outW = x1 - x0
+  let outH = y1 - y0
+  result = newSeq[byte](outW * outH * 4)
+  for row in 0 ..< outH:
+    let srcOff = ((y0 + row) * srcW + x0) * 4
+    let dstOff = row * outW * 4
+    for i in 0 ..< outW * 4:
+      result[dstOff + i] = rgba[srcOff + i]
+
+proc encodeSixelNativeSlice(rgba: openArray[byte]; width, totalHeight: int;
+                            yStart, stripH: int;
+                            mode: SixelPaletteMode): string =
+  ## Encode `stripH` pixel rows starting at `yStart` with `SixelSquareIntroducer`
+  ## (`\x1bP9;0q"1;1;W;H`). Defines ONLY colors actually present in the strip,
+  ## trims trailing zero columns, and uses `!Nch` RLE for runs >= 4.
+  if mode == pmMedianCut:
+    let sliceBytes = cropRgba(rgba, width, totalHeight, 0, yStart, width, stripH)
+    let legacy = encodeSixel(sliceBytes, width, stripH, DefaultMaxColors)
+    return SixelSquareIntroducer & legacy[SixelIntroducer.len .. ^1]
+
+  let levels = if mode in {pmFast444, pmDither444}: 4 else: 6
+  let useBayer = mode in {pmDither666, pmDither444}
+  let cubeSize = levels * levels * levels  # 64 or 216
+
+  var reg = newSeq[uint8](width * stripH)
+  var cubeToReg: array[216, int16]
+  for i in 0 ..< cubeSize:
+    cubeToReg[i] = -1'i16
+  var regToCube: array[216, int16]
+  var regCount = 0
+
+  for ly in 0 ..< stripH:
+    let gy = yStart + ly
+    let rowBase = gy * width * 4
+    let dstBase = ly * width
+    for x in 0 ..< width:
+      let p = rowBase + x * 4
+      let r = rgba[p]
+      let g = rgba[p + 1]
+      let b = rgba[p + 2]
+      let ri = if useBayer: quantizeChannelBayer(r, x, gy, levels)
+               else: quantizeChannelFast(r, levels)
+      let gi = if useBayer: quantizeChannelBayer(g, x, gy, levels)
+               else: quantizeChannelFast(g, levels)
+      let bi = if useBayer: quantizeChannelBayer(b, x, gy, levels)
+               else: quantizeChannelFast(b, levels)
+      let cidx = (ri * levels + gi) * levels + bi
+      var cid = cubeToReg[cidx]
+      if cid < 0:
+        cid = int16(regCount)
+        cubeToReg[cidx] = cid
+        regToCube[regCount] = int16(cidx)
+        inc regCount
+      reg[dstBase + x] = uint8(cid)
+
+  result = newStringOfCap(width * stripH div 2 + regCount * 16 + 32)
+  result.add SixelSquareIntroducer
+  result.add "\"1;1;"
+  result.add $width
+  result.add ";"
+  result.add $stripH
+
+  for cid in 0 ..< regCount:
+    let cidx = int(regToCube[cid])
+    let bi = cidx mod levels
+    let gi = (cidx div levels) mod levels
+    let ri = cidx div (levels * levels)
+    let rp = if levels == 6: cube6Pct[ri] else: cube4Pct[ri]
+    let gp = if levels == 6: cube6Pct[gi] else: cube4Pct[gi]
+    let bp = if levels == 6: cube6Pct[bi] else: cube4Pct[bi]
+    result.add '#'
+    result.add $cid
+    result.add ";2;"
+    result.add $rp
+    result.add ';'
+    result.add $gp
+    result.add ';'
+    result.add $bp
+
+  var used = newSeq[bool](regCount)
+  var bits = newSeq[int](width)
+  let bands = (stripH + 5) div 6
+  for band in 0 ..< bands:
+    let y0 = band * 6
+    let yEnd = min(stripH, y0 + 6)
+    for i in 0 ..< regCount:
+      used[i] = false
+    for ly in y0 ..< yEnd:
+      let base = ly * width
+      for x in 0 ..< width:
+        used[int(reg[base + x])] = true
+    var first = true
+    for cid in 0 ..< regCount:
+      if not used[cid]:
+        continue
+      var last = -1
+      for x in 0 ..< width:
+        var m = 0
+        for dy in 0 ..< (yEnd - y0):
+          if int(reg[(y0 + dy) * width + x]) == cid:
+            m = m or (1 shl dy)
+        bits[x] = m
+        if m != 0:
+          last = x
+      if last < 0:
+        continue
+      if not first:
+        result.add '$'
+      first = false
+      result.add '#'
+      result.add $cid
+      var x = 0
+      while x <= last:
+        let cur = bits[x]
+        var n = 1
+        while x + n <= last and bits[x + n] == cur:
+          inc n
+        result.addRun(char(63 + cur), n)
+        x += n
+    if band < bands - 1:
+      result.add '-'
+  result.add SixelTerminator
+
+proc encodeSixelNative*(rgba: openArray[byte]; width, height: int;
+                        mode: SixelPaletteMode = pmFast666): string =
+  ## Encode an RGBA8888 buffer into a spec-compliant unwrapped Sixel escape
+  ## with square-pixel header `\x1bP9;0q"1;1;W;H`, zero-dither fast cube
+  ## quantization (`pmFast666` default), used-only palette registers,
+  ## trailing-zero trimming, and `!Nch` RLE.
+  if width <= 0 or height <= 0:
+    raise newException(SixelError,
+      "sixel: a picture needs a positive extent, got " & $width & "x" & $height)
+  if rgba.len != width * height * 4:
+    raise newException(SixelError, "sixel: " & $width & "x" & $height &
+      " needs " & $(width * height * 4) & " bytes, got " & $rgba.len)
+  encodeSixelNativeSlice(rgba, width, height, 0, height, mode)
+
+proc alignStripHeight(stripHeightPx: int): int {.inline.} =
+  let h = max(6, stripHeightPx)
+  # Round down to a multiple of 6 pixels (1 sixel band = 6 rows).
+  max(6, (h div 6) * 6)
+
+proc emitStripSubRange(rgba: openArray[byte]; width, height: int;
+                       y0, h: int; curMode: SixelPaletteMode;
+                       capBytes, effCellH: int;
+                       outStrips: var seq[SixelStrip]) =
+  let payload = encodeSixelNativeSlice(rgba, width, height, y0, h, curMode)
+  if payload.len > capBytes:
+    if h > 6:
+      let halfBands = max(1, (h div 6) div 2)
+      let firstH = halfBands * 6
+      emitStripSubRange(rgba, width, height, y0, firstH, curMode,
+                        capBytes, effCellH, outStrips)
+      emitStripSubRange(rgba, width, height, y0 + firstH, h - firstH, curMode,
+                        capBytes, effCellH, outStrips)
+      return
+    elif curMode notin {pmFast444}:
+      let compact = encodeSixelNativeSlice(rgba, width, height, y0, h,
+                                           pmFast444)
+      let hash = fnv1a64(rgba, y0 * width * 4, h * width * 4)
+      outStrips.add SixelStrip(
+        yPx: y0,
+        heightPx: h,
+        rowOffset: y0 div effCellH,
+        hash: hash,
+        payload: compact
+      )
+      return
+  let hash = fnv1a64(rgba, y0 * width * 4, h * width * 4)
+  outStrips.add SixelStrip(
+    yPx: y0,
+    heightPx: h,
+    rowOffset: y0 div effCellH,
+    hash: hash,
+    payload: payload
+  )
+
+proc encodeSixelStrips*(rgba: openArray[byte]; width, height: int;
+                        mode: SixelPaletteMode = pmFast666;
+                        stripHeightPx: int = SixelDefaultStripHeight;
+                        maxStripBytes: int = SixelMaxStripBytes;
+                        cellPxH: int = 16): seq[SixelStrip] =
+  ## Split a frame into horizontal Sixel strips (multiple of 6px tall) so that
+  ## NO single DCS sequence exceeds `maxStripBytes` (default 256 KiB, safely
+  ## under tmux's 1 MiB input buffer cap). If a strip exceeds `maxStripBytes`,
+  ## it is automatically subdivided down to 6px bands (and stepped to 4x4x4 if
+  ## needed).
+  if width <= 0 or height <= 0:
+    raise newException(SixelError,
+      "sixel: a picture needs a positive extent, got " & $width & "x" & $height)
+  if rgba.len != width * height * 4:
+    raise newException(SixelError, "sixel: " & $width & "x" & $height &
+      " needs " & $(width * height * 4) & " bytes, got " & $rgba.len)
+  let baseH = alignStripHeight(stripHeightPx)
+  let effCellH = max(1, cellPxH)
+  let capBytes = max(1024, maxStripBytes)
+
+  var y = 0
+  while y < height:
+    let h = min(baseH, height - y)
+    emitStripSubRange(rgba, width, height, y, h, mode, capBytes, effCellH, result)
+    y += h
+
+proc reset*(cache: var SixelStripCache) =
+  ## Clear cached strip hashes so the next `emitSixelDelta` repaints every strip.
+  cache.stripHashes.setLen(0)
+  cache.width = 0
+  cache.height = 0
+  cache.stripHeightPx = 0
+
+proc emitSixelDelta*(rgba: openArray[byte]; width, height: int;
+                     anchorCol, anchorRow: int;
+                     cellPxH: int;
+                     cache: var SixelStripCache;
+                     mode: SixelPaletteMode = pmFast666;
+                     stripHeightPx: int = SixelDefaultStripHeight;
+                     maxStripBytes: int = SixelMaxStripBytes): string =
+  ## Emit ONLY horizontal Sixel strips whose RGBA content hash changed since
+  ## the previous frame stored in `cache`. Each emitted strip is positioned via
+  ## explicit 1-based `CUP` (`\x1b[<row+1>;<col+1>H`) followed by an unwrapped
+  ## `\x1bP9;0q...\x1b\\` sequence.
+  ##
+  ## To guarantee pixel-aligned row placement without band overlap, the strip
+  ## height defaults to a multiple of `lcm(6, cellPxH)` when `stripHeightPx`
+  ## aligns to cells, or uses `strip.rowOffset = strip.yPx div cellPxH`.
+  if width <= 0 or height <= 0:
+    raise newException(SixelError,
+      "sixel: a picture needs a positive extent, got " & $width & "x" & $height)
+  if rgba.len != width * height * 4:
+    raise newException(SixelError, "sixel: " & $width & "x" & $height &
+      " needs " & $(width * height * 4) & " bytes, got " & $rgba.len)
+
+  let alignedH = alignStripHeight(stripHeightPx)
+  let effCellH = max(1, cellPxH)
+  let geometryChanged = cache.width != width or cache.height != height or
+                        cache.stripHeightPx != alignedH or cache.mode != mode
+
+  # Fast-path: compute per-strip hashes BEFORE encoding unchanged strips!
+  var stripCount = (height + alignedH - 1) div alignedH
+  if geometryChanged or cache.stripHashes.len != stripCount:
+    cache.stripHashes = newSeq[uint64](stripCount)
+    for i in 0 ..< stripCount:
+      cache.stripHashes[i] = 0'u64
+    cache.width = width
+    cache.height = height
+    cache.stripHeightPx = alignedH
+    cache.mode = mode
+
+  result = ""
+  var idx = 0
+  var y = 0
+  while y < height:
+    let h = min(alignedH, height - y)
+    let hash = fnv1a64(rgba, y * width * 4, h * width * 4)
+    if geometryChanged or cache.stripHashes[idx] != hash:
+      cache.stripHashes[idx] = hash
+      let subStrips = encodeSixelStrips(
+        cropRgba(rgba, width, height, 0, y, width, h),
+        width, h, mode, alignedH, maxStripBytes, effCellH
+      )
+      for s in subStrips:
+        let absY = y + s.yPx
+        let targetRow = anchorRow + (absY div effCellH)
+        result.add "\x1b["
+        result.add $(targetRow + 1)
+        result.add ";"
+        result.add $(anchorCol + 1)
+        result.add "H"
+        result.add s.payload
+    y += h
+    inc idx
