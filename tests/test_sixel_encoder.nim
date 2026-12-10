@@ -180,3 +180,177 @@ suite "Sixel: the encoder, read back":
     except ImageError as e:
       refused = e.msg.contains("decode")
     check refused
+
+proc rgbaOf(w, h: int; f: proc (x, y: int): array[3, int]): seq[byte] =
+  picture(w, h, f)
+
+proc registerPercents(s: string): seq[array[3, int]] =
+  ## Every `#n;2;r;g;b` register definition in an escape, in order.
+  var i = 0
+  proc num(): int =
+    while i < s.len and s[i] in {'0' .. '9'}:
+      result = result * 10 + ord(s[i]) - ord('0')
+      inc i
+  while i < s.len:
+    if s[i] != '#':
+      inc i
+      continue
+    inc i
+    discard num()
+    if i + 2 < s.len and s[i] == ';' and s[i + 1] == '2' and s[i + 2] == ';':
+      i += 3
+      let r = num(); inc i
+      let g = num(); inc i
+      let b = num()
+      result.add [r, g, b]
+
+proc rowsEndWithEmptyColumns(s: string): bool =
+  ## Whether any sixel row ends with empty columns (`?`, possibly run-length
+  ## encoded) right before `$`, `-` or the string terminator.
+  let body = s[0 ..< s.len - 2] & "\x00"
+  for i in 0 ..< body.len - 1:
+    if body[i] == '?' and body[i + 1] in {'$', '-', '\x00'}:
+      return true
+
+suite "Sixel: the encoding rules the docs promise":
+
+  test "runs of four or more are one repeat introducer, shorter runs are literal":
+    # Row 0 of a 7x1 picture: 3 red columns then 4 blue ones.
+    let src = rgbaOf(7, 1, proc (x, y: int): array[3, int] =
+      if x < 3: [255, 0, 0] else: [0, 0, 255])
+    let s = encodeSixel(src, 7, 1)
+    check s.contains("@@@")
+    check not s.contains("!3@")
+    check s.contains("!4@")
+    let n = encodeSixelNative(src, 7, 1)
+    check n.contains("@@@")
+    check not n.contains("!3@")
+    check n.contains("!4@")
+
+  test "trailing empty columns are not written":
+    # A colour that only covers the left of a row stops where it stops.
+    let src = rgbaOf(9, 6, proc (x, y: int): array[3, int] =
+      if x < 2: [255, 255, 255] else: [0, 0, 0])
+    check not rowsEndWithEmptyColumns(encodeSixel(src, 9, 6))
+    check not rowsEndWithEmptyColumns(encodeSixelNative(src, 9, 6))
+    let d = decode(encodeSixel(src, 9, 6))
+    check d.pixels[0] == [255, 255, 255]
+    check d.pixels[8] == [0, 0, 0]
+
+  test "'-' separates bands: one fewer than the bands, none after the last":
+    let src = rgbaOf(3, 13, proc (x, y: int): array[3, int] = [9, 9, 9])
+    let s = encodeSixel(src, 3, 13)
+    check s.count('-') == 2
+    check not s.endsWith("-\x1b\\")
+    let n = encodeSixelNative(src, 3, 13)
+    check n.count('-') == 2
+    check not n.endsWith("-\x1b\\")
+
+  test "maxColors must be 1..1024":
+    let src = rgbaOf(2, 2, proc (x, y: int): array[3, int] = [x * 100, y * 100, 0])
+    for bad in [0, 1025]:
+      var refused = false
+      try:
+        discard paletteFor(src, 2, 2, bad)
+      except SixelError as e:
+        refused = e.msg.contains("maxColors")
+      check refused
+    check paletteFor(src, 2, 2, 1).colors.len == 1
+    check paletteFor(src, 2, 2, 1024).colors.len == 4
+
+  test "a picture with exactly maxColors colours keeps them all, undithered":
+    let src = rgbaOf(4, 4, proc (x, y: int): array[3, int] =
+      [(x mod 2) * 200, (y mod 2) * 200, 0])
+    let pal = paletteFor(src, 4, 4, 4)
+    check not pal.reduced
+    check pal.colors.len == 4
+
+  test "colours that show the same are one register":
+    # 0 and 1 are both 0 percent: the terminal cannot tell them apart.
+    let src = rgbaOf(2, 1, proc (x, y: int): array[3, int] = [x, 0, 0])
+    check paletteFor(src, 2, 1).colors.len == 1
+
+  test "median cut splits at the weighted median: two clusters, two registers":
+    # Four greys in two clusters. The median of four equal weights falls
+    # between the second and the third, so the registers are the cluster
+    # means, 5 and 205 (shown as 5 and 204).
+    let greys = [0, 10, 200, 210]
+    let src = rgbaOf(4, 1, proc (x, y: int): array[3, int] =
+      [greys[x], greys[x], greys[x]])
+    let pal = paletteFor(src, 4, 1, 2)
+    check pal.reduced
+    check pal.colors.len == 2
+    if pal.colors.len == 2:
+      for k in 0 .. 2:
+        check abs(int(pal.colors[0][k]) - 5) <= 2
+        check abs(int(pal.colors[1][k]) - 205) <= 2
+
+  test "Floyd-Steinberg: 7/16 of a pixel's error moves its right neighbour":
+    # Greys 0, 100 | 110, 255 make two registers, 51 and 181 (midpoint 116).
+    # Alone, 110 is nearer 51. After 100 is drawn as 51, 7/16 of its +49
+    # error lifts 110 to about 131, which is nearer 181.
+    let row = [100, 110, 0, 255]
+    let src = rgbaOf(4, 1, proc (x, y: int): array[3, int] =
+      [row[x], row[x], row[x]])
+    let pal = paletteFor(src, 4, 1, 2)
+    check pal.reduced
+    let reg = indexed(src, 4, 1, pal)
+    check pal.colors[reg[0]][0] < 116
+    check pal.colors[reg[1]][0] > 116
+
+  test "a picture that kept every colour is not dithered":
+    # 1 shows as 0 and 4 as 5: diffusing that rounding error would turn
+    # some of the 1s into 4s.
+    let src = rgbaOf(16, 16, proc (x, y: int): array[3, int] =
+      if x == 0 and y == 0: [4, 0, 0] else: [1, 0, 0])
+    let pal = paletteFor(src, 16, 16)
+    check not pal.reduced
+    let reg = indexed(src, 16, 16, pal)
+    for i in 1 ..< reg.len:
+      check reg[i] == reg[1]
+    check reg[0] != reg[1]
+
+  test "fast cubes round each channel to the nearest level":
+    let grey = rgbaOf(1, 1, proc (x, y: int): array[3, int] = [128, 128, 128])
+    # 6 levels: 128 is nearer 60 % (153) than 40 % (102).
+    check registerPercents(encodeSixelNative(grey, 1, 1, pmFast666)) ==
+      @[[60, 60, 60]]
+    let light = rgbaOf(1, 1, proc (x, y: int): array[3, int] = [170, 170, 170])
+    # 4 levels: 170 is the 2/3 level, 67 %.
+    check registerPercents(encodeSixelNative(light, 1, 1, pmFast444)) ==
+      @[[67, 67, 67]]
+
+  test "the 4x4x4 Bayer mode dithers a flat field, the 4x4x4 fast mode does not":
+    let flat = rgbaOf(8, 8, proc (x, y: int): array[3, int] = [128, 128, 128])
+    check registerPercents(encodeSixelNative(flat, 8, 8, pmFast444)).len == 1
+    check registerPercents(encodeSixelNative(flat, 8, 8, pmDither444)).len > 1
+
+  test "strips are whole bands: heights round down to a multiple of 6":
+    let src = rgbaOf(4, 40, proc (x, y: int): array[3, int] = [y * 6, 0, 0])
+    let strips = encodeSixelStrips(src, 4, 40, stripHeightPx = 20)
+    check strips.len == 3
+    for st in strips:
+      check st.yPx mod 6 == 0
+    check strips[0].heightPx == 18
+    check strips[1].yPx == 18
+    check strips[2].heightPx == 4
+
+  test "a single band over the byte cap is stepped down to the 4x4x4 cube":
+    # 200 columns of noise in one band: the 6x6x6 escape is far over 1 KiB.
+    let noisy = rgbaOf(200, 6, proc (x, y: int): array[3, int] =
+      [(x * 37 + y * 13) mod 256, (x * 19 + y * 53) mod 256,
+       (x * 71 + y * 29) mod 256])
+    check encodeSixelNative(noisy, 200, 6, pmFast666).len > 1024
+    let strips = encodeSixelStrips(noisy, 200, 6, pmFast666,
+                                   stripHeightPx = 6, maxStripBytes = 1024)
+    check strips.len == 1
+    for p in registerPercents(strips[0].payload):
+      for v in p:
+        check v in [0, 33, 67, 100]
+
+  test "delta strips are placed with 1-based CUP at the anchor":
+    let frame = rgbaOf(4, 6, proc (x, y: int): array[3, int] = [1, 2, 3])
+    var cache: SixelStripCache
+    let d = emitSixelDelta(frame, 4, 6, anchorCol = 0, anchorRow = 0,
+                           cellPxH = 6, cache = cache)
+    check d.startsWith("\x1b[1;1H\x1bP9;0q")
