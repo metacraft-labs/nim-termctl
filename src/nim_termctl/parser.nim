@@ -548,20 +548,16 @@ proc feed*(p: var Parser; bytes: openArray[byte]) =
         p.state = psApc
         p.buf.setLen(0)
       else:
-        # ESC <printable> = Alt+<key>. ESC followed by a control char =
-        # Alt+Ctrl+<key>.
-        if b < 0x20'u8:
-          # Re-dispatch control through the control path with kmAlt added.
-          # Easiest: add Alt to the most recently emitted key, but we
-          # haven't emitted yet. Build a synthetic key instead.
-          if b == 0x09'u8:
-            emitKey(p, keyOf(kcTab, {kmAlt}))
-          elif b == 0x0D'u8:
-            emitKey(p, keyOf(kcEnter, {kmAlt}))
-          elif b == 0x08'u8 or b == 0x7F'u8:
-            emitKey(p, keyOf(kcBackspace, {kmAlt}))
-          else:
-            discard
+        # ESC <printable> = Alt+<key>. ESC followed by a control char or
+        # DEL = the key that byte decodes to on its own, with kmAlt added:
+        # Alt+Ctrl+<letter>, Alt+Tab, Alt+Enter, Alt+Backspace (ESC DEL is
+        # how most terminals send Alt+Backspace). A byte the control path
+        # has no key for (0x1C-0x1F) emits no key.
+        if b < 0x20'u8 or b == 0x7F'u8:
+          let queued = p.queue.len
+          dispatchControl(p, b)
+          if p.queue.len > queued:
+            p.queue[^1].key.mods.incl kmAlt
         elif (b and 0x80'u8) == 0'u8:
           emitKey(p, keyChar(Rune(int(b)), {kmAlt}))
         else:

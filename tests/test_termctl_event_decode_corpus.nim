@@ -302,6 +302,23 @@ suite "L3: event decode corpus - the rest of the table":
     check parse("\x1b\x0D") == @[key(kcEnter, {kmAlt})]
     check parse("\x1b\x08") == @[key(kcBackspace, {kmAlt})]
 
+  test "Alt+Backspace (ESC DEL) and Alt+Ctrl+<key> (ESC + a control byte)":
+    # Most terminals send Alt+Backspace as ESC followed by DEL.
+    check parse("\x1b\x7F") == @[key(kcBackspace, {kmAlt})]
+    # ESC + a control byte is the key that byte decodes to on its own, with
+    # Alt added: a Ctrl+letter byte becomes Alt+Ctrl+<letter>.
+    check parse("\x1b\x01") == @[ch('a', {kmCtrl, kmAlt})]
+    check parse("\x1b\x1A") == @[ch('z', {kmCtrl, kmAlt})]
+    check parse("\x1b\x00") == @[key(kcChar, {kmCtrl, kmAlt})]
+    check parse("\x1b\x0A") == @[key(kcEnter, {kmAlt})]
+    # In a stream neither key is lost, and the byte after each is a plain key.
+    check parse("\x1b\x7Fx\x1b\x01y") ==
+      @[key(kcBackspace, {kmAlt}), ch('x'), ch('a', {kmCtrl, kmAlt}), ch('y')]
+    # Alt goes only to the key ESC + the control byte decodes to: after a
+    # control byte the parser has no key for, the key before it is unchanged.
+    let evs = parse("x\x1b\x1C")
+    check evs.len >= 1 and evs[0] == ch('x')
+
   test "an over-long CSI is re-issued as the keys that were typed":
     # 33 parameter bytes with no final byte: past the 32-byte limit.
     var digits = ""
