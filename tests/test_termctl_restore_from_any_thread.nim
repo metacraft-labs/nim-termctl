@@ -94,10 +94,20 @@ else:
     while true:
       discard posix.usleep(10_000)
 
+  {.push stackTrace: off, lineTrace: off.}
+  proc foreignWorker(arg: pointer): pointer {.noconv.} =
+    ## The same, on a thread the Nim runtime did not start (as a C library's
+    ## thread is): it has no Nim heap, which the runtime's own signal handler,
+    ## the action ours hands a fatal signal on to, needs in builds with stack
+    ## traces under refc. Runs no Nim code that needs one.
+    while true:
+      discard posix.usleep(10_000)
+  {.pop.}
+
   type ChildEnd = tuple[bytes: string, signalled: bool, signal: cint,
                         cooked: bool]
 
-  proc runChild(sig: cint): ChildEnd =
+  proc runChild(sig: cint; foreign = false): ChildEnd =
     let (master, slave) = openPtyPair()
     var pre: Termios
     discard tcGetAttr(slave, addr pre)
@@ -112,7 +122,11 @@ else:
       var keys = enableKeyReporting(krmKitty)
       installCtrlCHandler(proc () {.gcsafe.} = discard)
       var th: Thread[void]
-      createThread(th, worker)
+      var tid: Pthread
+      if foreign:
+        discard pthread_create(addr tid, nil, foreignWorker, nil)
+      else:
+        createThread(th, worker)
       var only: Sigset
       discard sigemptyset(only)
       discard sigaddset(only, sig)
@@ -158,7 +172,30 @@ else:
         ck tail.find(KittyPopSeq) < leave
         ck r.cooked
 
+  when defined(linux):
+    # Linux only: where the runtime emulates thread-local storage (macOS), a
+    # thread it did not start cannot run Nim code that keeps a stack trace,
+    # and the handler that takes the signal is Nim code.
+    suite "a thread the Nim runtime did not start takes the signal":
+      test "SIGABRT taken by a foreign thread ends the process with SIGABRT":
+        # Under refc with stack traces the runtime's handler, to which ours
+        # hands the signal on after the restore, faults on such a thread; the
+        # process must still die of the signal it was sent.
+        let r = runChild(SIGABRT, foreign = true)
+        checkpoint("bytes " & r.bytes.escape)
+        ck r.signalled
+        ck r.signal == SIGABRT
+        ck "<SURVIVED>" notin r.bytes
+        let tail = r.bytes.after("<MARK>")
+        ck tail.count(KittyPopSeq) == 1
+        let leave = tail.find("\e[?1049l")
+        ck leave >= 0
+        ck tail.find(KittyPopSeq) < leave
+        ck r.cooked
+
+  const foreignCases = (when defined(linux): 1 else: 0)
+
   suite "restore from any thread - assertion tally":
     test "CHECKS":
       echo "CHECKS: ", CHECKS
-      check CHECKS == 5 * 7
+      check CHECKS == (5 + foreignCases) * 7
