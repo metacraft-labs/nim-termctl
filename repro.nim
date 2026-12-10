@@ -85,6 +85,7 @@
 ##       runtime>`` head compiles + runs to exit 0 off Windows (the
 ##       non-Windows arm is a passing ``skip()`` suite — a real unittest
 ##       run, exit 0); ``test_sixel_encoder`` (pure encoder, no OS gate);
+##       ``test_style_sequences`` (pure SGR strings, no OS gate);
 ##       ``test_nimcache_is_worktree_local`` (runs ``nim dump`` against this
 ##       checkout to check the ``config.nims`` nimcache layout; its execute
 ##       edge declares the files that probe reads and the ``nim`` it runs).
@@ -172,6 +173,10 @@ const portableTestSpecs: seq[TermctlTestSpec] = @[
     binary: "build/test-bin/test_termctl_restore_from_any_thread"),
   TermctlTestSpec(source: "tests/test_sixel_encoder.nim",
     binary: "build/test-bin/test_sixel_encoder"),
+  # ``test_style_sequences`` checks the SGR strings ``style.nim`` builds;
+  # pure string functions, no OS gate.
+  TermctlTestSpec(source: "tests/test_style_sequences.nim",
+    binary: "build/test-bin/test_style_sequences"),
   TermctlTestSpec(source: "tests/test_graphics_protocols.nim",
     binary: "build/test-bin/test_graphics_protocols"),
   TermctlTestSpec(source: "tests/test_nimcache_is_worktree_local.nim",
