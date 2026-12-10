@@ -361,15 +361,66 @@ var gPreviousFatal: array[FatalSignals.len, Sigaction]
   ## stack-trace printer, or the default). Not thread-local: a crash is
   ## delivered to whichever thread faulted.
 
+var
+  gHandedOff: cint
+    ## The fatal signal `onFatalSignal` last handed to the previous action
+    ## (0: none yet), and the thread it did that on.
+  gHandedOffThread: Pthread
+
+proc handedOffSignalFaulted(sig: cint): bool =
+  ## Whether `sig` is a fault INSIDE the previous action we handed another
+  ## fatal signal to: same thread, and that signal still blocked here, which
+  ## it is while its handler runs. Async-signal-safe.
+  if gHandedOff == 0 or gHandedOff == sig:
+    return false
+  if pthread_equal(gHandedOffThread, pthread_self()) == 0:
+    return false
+  var none, current: Sigset
+  discard sigemptyset(none)
+  discard pthread_sigmask(SIG_BLOCK, none, current)
+  sigismember(current, gHandedOff) == 1
+
+proc dieOf(sig: cint) =
+  ## End the process with `sig`'s default action, from a thread that has
+  ## `sig` blocked: raise it (it stays pending), then unblock it, which
+  ## delivers it at once. Async-signal-safe.
+  var dfl = Sigaction()
+  dfl.sa_handler = SIG_DFL
+  discard sigemptyset(dfl.sa_mask)
+  dfl.sa_flags = 0
+  discard sigaction(sig, dfl, nil)
+  discard raiseHere(sig)
+  var only, old: Sigset
+  discard sigemptyset(only)
+  discard sigaddset(only, sig)
+  discard pthread_sigmask(SIG_UNBLOCK, only, old)
+
 proc onFatalSignal(sig: cint) {.noconv.} =
   ## Restore the terminal, then hand the signal back to the handler that was
   ## there before: reinstate it and raise the signal again. The signal is
   ## blocked while this handler runs, so the re-raise is delivered — to the
   ## previous action — the moment this returns, whether the crash was a real
   ## fault or a `kill`.
+  ##
+  ## The previous action can itself crash, and then the process must still
+  ## die of the signal it was sent. Nim's own handler (installed unless
+  ## `-d:noSignalHandler`) allocates its stack-trace text on the CURRENT
+  ## thread's heap in builds with stack traces. Under `--mm:refc` that heap
+  ## does not exist yet on a thread that is still starting (the signal can
+  ## land in its `initGC`), nor ever on a thread the Nim runtime did not
+  ## start, so the handler faults with SIGSEGV and that, not the SIGABRT the
+  ## process was sent, ended it
+  ## (tests/test_termctl_restore_from_any_thread.nim). A fault arriving here
+  ## while a handed-off signal's handler runs on this thread is that crash:
+  ## the terminal is already restored, so end the process with the handed-off
+  ## signal's default action.
+  if handedOffSignalFaulted(sig):
+    dieOf(gHandedOff)
   restoreTerminalSafe()
   for i, fatal in FatalSignals:
     if fatal == sig:
+      gHandedOffThread = pthread_self()
+      gHandedOff = sig
       discard sigaction(sig, gPreviousFatal[i], nil)
   discard raiseHere(sig)
 
