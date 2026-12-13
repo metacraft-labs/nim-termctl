@@ -877,24 +877,63 @@ proc uninstallWinchHandler*() =
 # SIGTSTP: give the terminal back before stopping, take it again on SIGCONT
 # ---------------------------------------------------------------------------
 
+type HeldModes = object
+  ## What this process held of the terminal when it gave it back.
+  held, alt, mouse, paste, focus: bool
+  keys: int
+
+proc giveBack(): HeldModes =
+  ## Records what is held and writes the restore every exit path writes, so
+  ## the terminal has its screen, its cursor and cooked input. Async-signal-
+  ## safe (`write(2)`, `tcsetattr`).
+  result = HeldModes(held: gNeedsRestore, alt: gAltScreenActive,
+    mouse: gMouseActive, paste: gPasteActive, focus: gFocusActive,
+    keys: gKeyReportingActive)
+  restoreTerminalSafe()
+
+proc takeAgain(m: HeldModes) =
+  ## Puts back what `giveBack` recorded: raw mode, the alternate screen,
+  ## mouse, paste, focus and extended keys, then the application's own bytes
+  ## (`setExtraResume`), and nudges the SIGWINCH self-pipe so a loop blocked
+  ## in `select` wakes and paints a whole frame (`takeResumed`).
+  ## Async-signal-safe.
+  if m.held and gActiveTty >= 0:
+    discard tcSetAttr(gActiveTty, TCSAFLUSH, addr gRawTermios)
+    gNeedsRestore = true
+    if m.alt:
+      writeAllSafe(STDOUT_FILENO, "\x1b[?1049h")
+      gAltScreenActive = true
+    if m.mouse:
+      writeAllSafe(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h")
+      gMouseActive = true
+    if m.paste:
+      writeAllSafe(STDOUT_FILENO, "\x1b[?2004h")
+      gPasteActive = true
+    if m.focus:
+      writeAllSafe(STDOUT_FILENO, "\x1b[?1004h")
+      gFocusActive = true
+    if m.keys == 1:
+      writeAllSafe(STDOUT_FILENO, KittyPushDisambiguateSeq)
+    elif m.keys == 2:
+      writeAllSafe(STDOUT_FILENO, ModifyOtherKeysOnSeq)
+    gKeyReportingActive = m.keys
+    if gExtraResumeLen > 0:
+      discard cWrite(STDOUT_FILENO, cast[pointer](addr gExtraResume[0]),
+                     csize_t(gExtraResumeLen))
+    gResumed = true
+    if gWinchHandlerInstalled and gWinchPipeW >= 0:
+      var b: byte = 1
+      discard cWrite(gWinchPipeW, addr b, csize_t(1))
+
 proc onSuspend(sig: cint) {.noconv.} =
   ## A STOP. Async-signal-safe throughout (`write(2)`, `tcsetattr`,
-  ## `sigaction`, `sigprocmask`, `kill`). The restore every exit path writes
-  ## runs first, so the shell the user returns to has its screen, its
+  ## `sigaction`, `sigprocmask`, `kill`). The terminal is given back first
+  ## (`giveBack`), so the shell the user returns to has its screen, its
   ## cursor and cooked input; then the process stops — the default action,
   ## raised with SIGTSTP unblocked so it takes effect HERE, inside the
-  ## handler. When it is continued, `kill` returns: raw mode, the alternate
-  ## screen, mouse, paste, focus and extended keys are put back as they were,
-  ## then the application's own bytes (`setExtraResume`), and the SIGWINCH
-  ## self-pipe is nudged so a loop blocked in `select` wakes and paints a
-  ## whole frame (`takeResumed`).
-  let held = gNeedsRestore
-  let alt = gAltScreenActive
-  let mouse = gMouseActive
-  let paste = gPasteActive
-  let focus = gFocusActive
-  let keys = gKeyReportingActive
-  restoreTerminalSafe()
+  ## handler. When it is continued, `kill` returns and the terminal is taken
+  ## again (`takeAgain`).
+  let modes = giveBack()
   var dfl = Sigaction()
   dfl.sa_handler = SIG_DFL
   discard sigemptyset(dfl.sa_mask)
@@ -907,33 +946,34 @@ proc onSuspend(sig: cint) {.noconv.} =
   discard kill(getpid(), SIGTSTP)
   # Continued.
   installSuspendHandler()
-  if held and gActiveTty >= 0:
-    discard tcSetAttr(gActiveTty, TCSAFLUSH, addr gRawTermios)
-    gNeedsRestore = true
-    if alt:
-      writeAllSafe(STDOUT_FILENO, "\x1b[?1049h")
-      gAltScreenActive = true
-    if mouse:
-      writeAllSafe(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h")
-      gMouseActive = true
-    if paste:
-      writeAllSafe(STDOUT_FILENO, "\x1b[?2004h")
-      gPasteActive = true
-    if focus:
-      writeAllSafe(STDOUT_FILENO, "\x1b[?1004h")
-      gFocusActive = true
-    if keys == 1:
-      writeAllSafe(STDOUT_FILENO, KittyPushDisambiguateSeq)
-    elif keys == 2:
-      writeAllSafe(STDOUT_FILENO, ModifyOtherKeysOnSeq)
-    gKeyReportingActive = keys
-    if gExtraResumeLen > 0:
-      discard cWrite(STDOUT_FILENO, cast[pointer](addr gExtraResume[0]),
-                     csize_t(gExtraResumeLen))
-    gResumed = true
-    if gWinchHandlerInstalled and gWinchPipeW >= 0:
-      var b: byte = 1
-      discard cWrite(gWinchPipeW, addr b, csize_t(1))
+  takeAgain(modes)
+
+var
+  gHandedBack: HeldModes
+  gIsHandedBack: bool
+
+proc handTerminalBack*() =
+  ## Gives the terminal back for a while, as a stop does but without
+  ## stopping: the screen, the cursor and cooked input are the terminal's,
+  ## for a program that needs it (an editor, polkit's text agent asking for a
+  ## password). `takeTerminalBack` takes it again. A second call before then
+  ## does nothing.
+  if gIsHandedBack: return
+  gHandedBack = giveBack()
+  gIsHandedBack = true
+
+proc takeTerminalBack*() =
+  ## Takes the terminal again after `handTerminalBack`, exactly as after a
+  ## continued stop: `takeResumed` then answers true once, so the
+  ## application paints a whole frame. Does nothing if it was not handed
+  ## back.
+  if not gIsHandedBack: return
+  gIsHandedBack = false
+  takeAgain(gHandedBack)
+
+proc terminalHandedBack*(): bool =
+  ## Whether the terminal is handed back (`handTerminalBack`) right now.
+  gIsHandedBack
 
 # ---------------------------------------------------------------------------
 # Test-only hooks

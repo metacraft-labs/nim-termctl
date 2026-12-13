@@ -34,6 +34,19 @@ proc childMain(mode: string) =
     writeExtraRestore()
     disableRawMode(rm)
     quit(0)
+  if mode == "hand":
+    # The terminal handed back for a while (`handTerminalBack`), as for an
+    # editor or a password prompt, then taken again (`takeTerminalBack`).
+    handTerminalBack()
+    var t: Termios
+    discard tcGetAttr(STDIN_FILENO, addr t)
+    stdout.write(if (t.c_lflag and ICANON) == 0: "HANDED RAW\n" else: "HANDED COOKED\n")
+    stdout.flushFile()
+    takeTerminalBack()
+    discard tcGetAttr(STDIN_FILENO, addr t)
+    stdout.write(if (t.c_lflag and ICANON) == 0: "TAKEN RAW" else: "TAKEN COOKED")
+    stdout.write(if takeResumed(): " RESUMED\n" else: " NOT-RESUMED\n")
+    stdout.flushFile()
   if mode == "segv":
     # A real fault, not a `kill`: the crash handler restores, then the
     # runtime's own handler (or the default) ends the process.
@@ -160,6 +173,24 @@ suite "setExtraRestore":
   test "a crash (SIGSEGV) writes the registered bytes before it ends":
     let out4 = runChild("segv", kill = false)
     check out4.afterReady.contains(Sequence)
+
+  test "handing the terminal back writes them; taking it again puts raw mode and the resume back":
+    var (pid, master, seen) = spawnChild("hand")
+    var got = seen
+    for i in 0 ..< 40:
+      got.add readAll(master, 100)
+      if got.contains("TAKEN"): break
+    checkpoint("handed back and taken: " & got.escape)
+    let handed = got.find("HANDED COOKED")
+    check handed > 0
+    # The restore before the terminal is handed back, the resume after.
+    check got.find(Sequence) in 0 ..< handed
+    check got.find(Resume, start = handed) > handed
+    check got.contains("TAKEN RAW RESUMED")
+    var status: cint
+    discard posix.kill(pid, SIGTERM)
+    discard waitReading(pid, master, status)
+    discard close(master)
 
   test "SIGTSTP writes them before the stop; SIGCONT takes the terminal again":
     if runningUnderValgrind():
