@@ -337,9 +337,12 @@ else:
 
 proc inspectPassiveEnv*(inFd: cint = STDIN_FILENO;
                         outFd: cint = STDOUT_FILENO;
-                        queryTmux: bool = true): ProbeEnv =
+                        queryTmux: bool = true;
+                        tmuxQueryTimeoutMs: int = DefaultTmuxQueryTimeoutMs): ProbeEnv =
   ## Phase 1: Capture passive environment variables, TTY status, TIOCGWINSZ
   ## pixel geometry, mosh ancestor chain, and bounded tmux client metadata.
+  ## `tmuxQueryTimeoutMs` bounds the `tmux display-message` query; when it
+  ## expires the tmux fields stay empty (depth 1, no passthrough).
   result.term = getEnv("TERM")
   result.termProgram = getEnv("TERM_PROGRAM")
   result.lcTerminal = getEnv("LC_TERMINAL")
@@ -371,7 +374,7 @@ proc inspectPassiveEnv*(inFd: cint = STDIN_FILENO;
     result.winszYPixel = px.ypixel
     result.ancestorHasMosh = hasMoshAncestor(int(getpid()))
     if queryTmux and result.tmuxEnv.len > 0:
-      queryTmuxMetadata(result)
+      queryTmuxMetadata(result, tmuxQueryTimeoutMs)
     result.posixShmAvailable = testPosixShmAvailable()
   else:
     result.isTty = isTty(outFd)
@@ -882,11 +885,12 @@ proc negotiateTerminalCaps*(env: ProbeEnv; probe: ProbeResponse): TerminalCaps =
 proc detectTerminalCapabilities*(inFd: cint = STDIN_FILENO;
                                  outFd: cint = STDOUT_FILENO;
                                  runProbe: bool = true;
-                                 timeoutMs: int = 0): TerminalCaps =
+                                 timeoutMs: int = 0;
+                                 tmuxQueryTimeoutMs: int = DefaultTmuxQueryTimeoutMs): TerminalCaps =
   ## Run the complete 4-phase evidence-based terminal graphics negotiation
   ## pipeline. Safe on non-TTYs, pipes, dumb terminals, mosh, and arbitrarily
   ## nested tmux chains (never hangs due to DA1 sentinel + hard timeout ceiling).
-  let env = inspectPassiveEnv(inFd, outFd)
+  let env = inspectPassiveEnv(inFd, outFd, tmuxQueryTimeoutMs = tmuxQueryTimeoutMs)
   let termLow = env.term.toLowerAscii()
   let isMosh = env.ancestorHasMosh or env.tmuxClientHasMosh
   var probe = ProbeResponse()

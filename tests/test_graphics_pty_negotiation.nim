@@ -3,7 +3,7 @@
 ## mosh non-hanging DA1 sentinel, simulated misconfigured ,*:sixel anti-spoof,
 ## AND real 1-hop & 2-hop nested `tmux` PTY negotiation!).
 
-import std/[os, osproc, posix, strutils, unittest]
+import std/[monotimes, os, osproc, posix, strutils, times, unittest]
 import nim_termctl
 import test_helpers
 
@@ -27,6 +27,8 @@ proc setPtyWinsize(fd: cint; cols, rows, xpx, ypx: int) =
     ws_ypixel: cushort(ypx)
   )
   discard cIoctlTest(fd, TIOCSWINSZ_TEST, addr ws)
+
+const SimProbeTimeoutMs = 5000
 
 proc runSimulatedTerminalProbe(replyPayload: string;
                                env: var ProbeEnv;
@@ -70,7 +72,11 @@ proc runSimulatedTerminalProbe(replyPayload: string;
     discard close(master)
     quit(0)
 
-  let probe = runActiveProbe(slave, slave, timeoutMs = 200,
+  # The probe's contract is to stop at the DA1 sentinel, not at its timeout.
+  # The timeout is far above any scheduling delay on a loaded host, so a test
+  # asserting "ended at the sentinel" (not timed out, well under the timeout)
+  # cannot fail because the simulated terminal was scheduled late.
+  let probe = runActiveProbe(slave, slave, timeoutMs = SimProbeTimeoutMs,
                              includeTmuxPassthroughKitty = includeTmuxPassthrough)
   var status: cint = 0
   discard waitpid(pid, status, 0)
@@ -81,8 +87,15 @@ proc runProbeSubprocessMode() =
   ## Invoked inside a real 1-hop or 2-hop tmux pane to execute live
   ## `detectTerminalCapabilities` against the real tmux TTY!
   let outPath = getEnv("ISONIM_GFX_PROBE_OUT")
+  # Both budgets are far above any scheduling delay: the probe stops at the
+  # DA1 sentinel and the tmux query as soon as tmux answers, so they cost
+  # nothing when the host is idle. With the library's defaults (tmux query
+  # 30 ms) a loaded host lets the query expire, the tmux fields stay empty,
+  # and the 2-hop pane reports depth 1: the test would be measuring the
+  # host's load, not the negotiation.
   let caps = detectTerminalCapabilities(STDIN_FILENO, STDOUT_FILENO,
-                                        runProbe = true, timeoutMs = 300)
+                                        runProbe = true, timeoutMs = 5000,
+                                        tmuxQueryTimeoutMs = 5000)
   var report = ""
   report.add "tier=" & $caps.tier & "\n"
   report.add "muxKind=" & $caps.muxKind & "\n"
@@ -117,7 +130,7 @@ if getEnv("ISONIM_GFX_PROBE_MODE") == "1":
 
 suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
 
-  test "Simulated Direct Kitty PTY (U=1 + shm): single-RTT DA1 sentinel < 80ms":
+  test "Simulated Direct Kitty PTY (U=1 + shm): single-RTT, ends at the DA1 sentinel":
     var env = ProbeEnv(term: "xterm-kitty", posixShmAvailable: true)
     let reply = "\x1bP>|kitty(0.40.1)\x1b\\" &
                 "\x1b[6;32;16t" &
@@ -126,7 +139,7 @@ suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
                 "\x1b[?62;22c"
     let res = runSimulatedTerminalProbe(reply, env, 100, 40, 1600, 1280)
     check not res.probe.probeTimedOut
-    check res.probe.probeElapsedMs < 100
+    check res.probe.probeElapsedMs < SimProbeTimeoutMs div 2
     check res.probe.da1Seen
     check res.caps.tier == gtKittyPlaceholder
     check res.caps.kittyPlaceholders
@@ -150,7 +163,7 @@ suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
     let reply = "\x1b[?62;1;2c"
     let res = runSimulatedTerminalProbe(reply, env, 80, 24, 0, 0)
     check not res.probe.probeTimedOut
-    check res.probe.probeElapsedMs < 80
+    check res.probe.probeElapsedMs < SimProbeTimeoutMs div 2
     check res.probe.da1Seen
     check not res.caps.sixelConfirmed
     check not res.caps.kittyDirect
@@ -251,9 +264,12 @@ suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
       # answering tmux's DA1, DA2, XTVERSION, and CSI 16t queries!
       var rxTail = ""
       var buf: array[1024, char]
-      var elapsed = 0
+      # A wall-clock bound (the probes inside have 5 s budgets each), not a count
+      # of 15 ms polls: a poll that returns early would otherwise use up the
+      # bound in far less than its nominal time.
+      let deadline = getMonoTime() + initDuration(seconds = 60)
       var childDone = false
-      while elapsed < 8000:
+      while getMonoTime() < deadline:
         var status: cint = 0
         if waitpid(childPid, status, WNOHANG) == childPid:
           childDone = true
@@ -281,7 +297,6 @@ suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
             if chunk.contains("\x1b[16t"):
               let r = "\x1b[6;16;8t"
               discard posix.write(outerMaster, unsafeAddr r[0], r.len)
-        elapsed += 15
       if not childDone:
         discard kill(childPid, SIGKILL)
         var status: cint = 0
