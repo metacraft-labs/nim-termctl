@@ -16,7 +16,14 @@
 ## kernel can deliver it only to the worker. The parent reads what the child
 ## told the terminal and checks the termios it left behind.
 
-when defined(windows):
+when not compileOption("threads"):
+  # Every case here needs a second thread, and a --threads:off build has
+  # none to start: the property is untestable there, not violated.
+  import std/unittest
+  suite "restore from any thread":
+    test "needs --threads:on":
+      skip()
+elif defined(windows):
   # Windows has no process-directed signals, but the same thing happens on
   # another road: a console control handler always runs on a NEW thread. So
   # the case here is the state set on the main thread, read from a thread

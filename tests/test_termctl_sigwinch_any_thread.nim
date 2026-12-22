@@ -25,7 +25,14 @@
 ## process, so the kernel can deliver it only to the worker. The byte must
 ## arrive on the real pipe.
 
-when defined(windows):
+when not compileOption("threads"):
+  # Every case here needs a second thread, and a --threads:off build has
+  # none to start: the property is untestable there, not violated.
+  import std/unittest
+  suite "L3: SIGWINCH on another thread":
+    test "needs --threads:on":
+      skip()
+elif defined(windows):
   # Windows has no SIGWINCH; console resizes arrive as input records and are
   # covered by test_termctl_sigwinch_resize.nim.
   import std/unittest
