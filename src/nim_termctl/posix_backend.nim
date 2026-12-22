@@ -362,28 +362,22 @@ var gPreviousFatal: array[FatalSignals.len, Sigaction]
   ## delivered to whichever thread faulted.
 
 var
-  gHandedOff: cint
-    ## The fatal signal `onFatalSignal` last handed to the previous action
-    ## (0: none yet), and the thread it did that on.
-  gHandedOffThread: Pthread
+  gHandOffSignal: cint
+    ## The fatal signal whose previous action `onFatalSignal` is running right
+    ## now (0: none), and the thread it runs on. Set only for the duration of
+    ## that call, so it says exactly "we are inside the hand-off".
+  gHandOffThread: Pthread
 
-proc handedOffSignalFaulted(sig: cint): bool =
-  ## Whether `sig` is a fault INSIDE the previous action we handed another
-  ## fatal signal to: same thread, and that signal still blocked here, which
-  ## it is while its handler runs. Async-signal-safe.
-  if gHandedOff == 0 or gHandedOff == sig:
-    return false
-  if pthread_equal(gHandedOffThread, pthread_self()) == 0:
-    return false
-  var none, current: Sigset
-  discard sigemptyset(none)
-  discard pthread_sigmask(SIG_BLOCK, none, current)
-  sigismember(current, gHandedOff) == 1
+proc faultInsideHandOff(sig: cint): bool =
+  ## Whether `sig` is a fault INSIDE the previous action we are handing
+  ## another fatal signal to on this thread. Async-signal-safe.
+  gHandOffSignal != 0 and gHandOffSignal != sig and
+    pthread_equal(gHandOffThread, pthread_self()) != 0
 
 proc dieOf(sig: cint) =
-  ## End the process with `sig`'s default action, from a thread that has
-  ## `sig` blocked: raise it (it stays pending), then unblock it, which
-  ## delivers it at once. Async-signal-safe.
+  ## End the process with `sig`'s default action: raise it, then unblock it
+  ## in case this thread has it blocked, which delivers it at once.
+  ## Async-signal-safe.
   var dfl = Sigaction()
   dfl.sa_handler = SIG_DFL
   discard sigemptyset(dfl.sa_mask)
@@ -395,34 +389,88 @@ proc dieOf(sig: cint) =
   discard sigaddset(only, sig)
   discard pthread_sigmask(SIG_UNBLOCK, only, old)
 
-proc onFatalSignal(sig: cint) {.noconv.} =
-  ## Restore the terminal, then hand the signal back to the handler that was
-  ## there before: reinstate it and raise the signal again. The signal is
-  ## blocked while this handler runs, so the re-raise is delivered — to the
-  ## previous action — the moment this returns, whether the crash was a real
-  ## fault or a `kill`.
+proc isHandler(action: Sigaction): bool =
+  ## Whether `action` runs a function, rather than being SIG_DFL or SIG_IGN.
+  ## With SA_SIGINFO the function is `sa_sigaction`, which can be neither.
+  (action.sa_flags and SA_SIGINFO) != 0 or
+    (action.sa_handler != SIG_DFL and action.sa_handler != SIG_IGN)
+
+proc onFatalSignal(sig: cint; info: ptr SigInfo; context: pointer) {.noconv.} =
+  ## Restore the terminal, then hand the signal on to the action that was
+  ## there before, and leave that action installed.
   ##
-  ## The previous action can itself crash, and then the process must still
-  ## die of the signal it was sent. Nim's own handler (installed unless
+  ## SIG_DFL or SIG_IGN before us: reinstate it and raise the signal again on
+  ## this thread. The signal is blocked while this handler runs, so the
+  ## re-raise is delivered the moment this returns, whether the crash was a
+  ## real fault or a `kill`.
+  ##
+  ## A handler before us (the language runtime's stack-trace printer): CALL
+  ## it, here, with the signal unblocked and its disposition at SIG_DFL while
+  ## it runs. That handler can itself crash, and the process must still die
+  ## of the signal it was sent. Nim's own handler (installed unless
   ## `-d:noSignalHandler`) allocates its stack-trace text on the CURRENT
   ## thread's heap in builds with stack traces. Under `--mm:refc` that heap
   ## does not exist yet on a thread that is still starting (the signal can
   ## land in its `initGC`), nor ever on a thread the Nim runtime did not
-  ## start, so the handler faults with SIGSEGV and that, not the SIGABRT the
-  ## process was sent, ended it
-  ## (tests/test_termctl_restore_from_any_thread.nim). A fault arriving here
-  ## while a handed-off signal's handler runs on this thread is that crash:
-  ## the terminal is already restored, so end the process with the handed-off
-  ## signal's default action.
-  if handedOffSignalFaulted(sig):
-    dieOf(gHandedOff)
+  ## start, nor, on macOS, where thread-local storage is emulated, on a
+  ## worker; and so it faults
+  ## (tests/test_termctl_restore_from_any_thread.nim). Two cases:
+  ##
+  ## - It faults with the SAME signal it was handed (SIGSEGV inside the
+  ##   SIGSEGV handler). Unblocked and at SIG_DFL, that fault is the default
+  ##   action, and the process dies of it. Re-delivered to the previous
+  ##   handler instead (reinstated, then raised), the fault arrives while the
+  ##   signal is blocked by that handler's own entry, and XNU then neither
+  ##   delivers it nor ends the process: the thread faulted for good, and the
+  ##   process outlived the signal it was sent.
+  ## - It faults with ANOTHER fatal signal (SIGSEGV inside the SIGABRT
+  ##   handler). That reaches this handler, which is still installed for it;
+  ##   `faultInsideHandOff` recognises it, and the process dies of the signal
+  ##   that was handed off.
+  ##
+  ## Once the previous handler returns (one that recovers, as a runtime that
+  ## uses SIGSEGV on purpose does), it is reinstated, as it would have been
+  ## had we re-raised the signal to it.
+  if faultInsideHandOff(sig):
+    dieOf(gHandOffSignal)
   restoreTerminalSafe()
   for i, fatal in FatalSignals:
-    if fatal == sig:
-      gHandedOffThread = pthread_self()
-      gHandedOff = sig
-      discard sigaction(sig, gPreviousFatal[i], nil)
-  discard raiseHere(sig)
+    if fatal != sig:
+      continue
+    var previous = gPreviousFatal[i]
+    if not isHandler(previous):
+      discard sigaction(sig, previous, nil)
+      discard raiseHere(sig)
+      return
+    var dfl = Sigaction()
+    dfl.sa_handler = SIG_DFL
+    discard sigemptyset(dfl.sa_mask)
+    dfl.sa_flags = 0
+    discard sigaction(sig, dfl, nil)
+    # What the previous action asked to have blocked while it runs, except the
+    # signal itself; `entryMask` is this handler's mask, restored after.
+    var blocked = previous.sa_mask
+    discard sigdelset(blocked, sig)
+    var entryMask, ignored: Sigset
+    discard pthread_sigmask(SIG_BLOCK, blocked, entryMask)
+    var only: Sigset
+    discard sigemptyset(only)
+    discard sigaddset(only, sig)
+    discard pthread_sigmask(SIG_UNBLOCK, only, ignored)
+    gHandOffThread = pthread_self()
+    gHandOffSignal = sig
+    if (previous.sa_flags and SA_SIGINFO) != 0:
+      # Read into a local first: on Linux `sa_sigaction` is an accessor over
+      # the C union, not a field, so `previous.sa_sigaction(...)` would pass
+      # the arguments to the accessor.
+      let action = previous.sa_sigaction
+      action(sig, info, context)
+    else:
+      previous.sa_handler(sig)
+    gHandOffSignal = 0
+    discard pthread_sigmask(SIG_SETMASK, entryMask, ignored)
+    discard sigaction(sig, previous, nil)
+    return
 
 proc onSuspend(sig: cint) {.noconv.}
   ## SIGTSTP — defined beside the SIGWINCH self-pipe it nudges.
@@ -449,9 +497,11 @@ proc installSignalHandlers() =
   # before the process stops, and taken again when it is continued.
   installSuspendHandler()
   var fatal = Sigaction()
-  fatal.sa_handler = onFatalSignal
+  # SA_SIGINFO: the previous action may want the siginfo and context, and
+  # `onFatalSignal` passes on the ones the kernel gave it.
+  fatal.sa_sigaction = onFatalSignal
   discard sigemptyset(fatal.sa_mask)
-  fatal.sa_flags = 0
+  fatal.sa_flags = SA_SIGINFO
   for i, sig in FatalSignals:
     discard sigaction(sig, fatal, addr gPreviousFatal[i])
 
