@@ -3,7 +3,7 @@
 ## mosh non-hanging DA1 sentinel, simulated misconfigured ,*:sixel anti-spoof,
 ## AND real 1-hop & 2-hop nested `tmux` PTY negotiation!).
 
-import std/[monotimes, os, osproc, posix, strutils, times, unittest]
+import std/[monotimes, os, osproc, posix, strutils, tempfiles, times, unittest]
 import nim_termctl
 import test_helpers
 
@@ -128,6 +128,21 @@ if getEnv("ISONIM_GFX_PROBE_MODE") == "1":
   runProbeSubprocessMode()
   quit(0)
 
+proc createTmuxSocketDir(): string =
+  ## A private directory for the sockets of this run's tmux servers. tmux does
+  ## not remove its socket when the server exits, so with `-L` every run would
+  ## leave dead files in the shared /tmp/tmux-<uid>.
+  ##
+  ## A Unix socket path has room for 103 bytes on macOS and 107 on Linux. When
+  ## the temporary directory is too deep for that, /tmp takes its place.
+  const
+    Prefix = "gfx-"
+    LongestName = Prefix.len + 12 + "/outer".len  # 12: the random part, ample
+    MaxSocketPath = 103
+  let base = getTempDir()
+  createTempDir(Prefix, "",
+                if base.len + LongestName <= MaxSocketPath: base else: "/tmp")
+
 suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
 
   test "Simulated Direct Kitty PTY (U=1 + shm): single-RTT, ends at the DA1 sentinel":
@@ -195,8 +210,9 @@ suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
     else:
       let selfExe = getAppFilename()
       let pidTag = $getCurrentProcessId()
-      let sockOuter = "isonim-gfx-outer-" & pidTag
-      let sockInner = "isonim-gfx-inner-" & pidTag
+      let sockDir = createTmuxSocketDir()
+      let sockOuter = sockDir / "outer"
+      let sockInner = sockDir / "inner"
       let confPath = getTempDir() / ("isonim-gfx-tmux-" & pidTag & ".conf")
       let out1Path = getTempDir() / ("isonim-gfx-hop1-" & pidTag & ".txt")
       let out2Path = getTempDir() / ("isonim-gfx-hop2-" & pidTag & ".txt")
@@ -223,16 +239,17 @@ suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
         "#!/bin/sh\n" &
         "sleep 0.25\n" &
         "ISONIM_GFX_PROBE_MODE=1 ISONIM_GFX_PROBE_OUT=\"" & out1Path & "\" \"" & selfExe & "\"\n" &
-        "env -u TMUX \"" & tmuxBin & "\" -L \"" & sockInner & "\" -f \"" & confPath & "\" " &
+        "env -u TMUX \"" & tmuxBin & "\" -S \"" & sockInner & "\" -f \"" & confPath & "\" " &
           "new-session -s inner \"" & script2Path & "\"\n" &
         "exit 0\n")
       inclFilePermissions(script1Path, {fpUserExec})
 
       defer:
-        discard execCmd(tmuxBin & " -L " & sockInner & " kill-server 2>/dev/null || true")
-        discard execCmd(tmuxBin & " -L " & sockOuter & " kill-server 2>/dev/null || true")
+        discard execCmd(tmuxBin & " -S " & quoteShell(sockInner) & " kill-server 2>/dev/null || true")
+        discard execCmd(tmuxBin & " -S " & quoteShell(sockOuter) & " kill-server 2>/dev/null || true")
         for p in [confPath, out1Path, out2Path, script1Path, script2Path]:
           if fileExists(p): removeFile(p)
+        removeDir(sockDir)
 
       let (outerMaster, outerSlave) = openPtyPair()
       defer:
@@ -254,7 +271,7 @@ suite "Graphics PTY Negotiation: Simulated Terminals & Live Nested tmux":
         delEnv("TMUX")
         delEnv("TMUX_PANE")
         let argv = allocCStringArray([
-          tmuxBin, "-L", sockOuter, "-f", confPath,
+          tmuxBin, "-S", sockOuter, "-f", confPath,
           "new-session", "-s", "outer", script1Path
         ])
         discard execv(cstring(tmuxBin), argv)

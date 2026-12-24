@@ -7,6 +7,8 @@ nim-cache/
 result
 result-*
 test-logs/
+# Core files valgrind writes for the test children that die on a fatal signal.
+vgcore.*
 tests/test_*
 !tests/*.nim
 !tests/*.nims
