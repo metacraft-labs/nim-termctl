@@ -68,6 +68,11 @@ jobs:
           owner: metacraft-labs
 
       - name: Setup dev env (reprobuild flavor)
+        # Without a limit a stuck setup holds its runner for the job's full six
+        # hours, and there are few Windows ARM64 runners. The slowest setup
+        # that succeeded took about two hours: that leg had to compile the
+        # build engine first.
+        timeout-minutes: 180
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
