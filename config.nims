@@ -71,3 +71,12 @@ block worktreeLocalNimcache:
   if rel.len > 0:
     cacheDir.add("/" & rel)
   switch("nimcache", cacheDir & "/" & project & suffix)
+
+## Style gate: the identifier style the Justfile's `nim-flags` enforce
+## (`--styleCheck:usages --styleCheck:error`), applied to every compile in the
+## checkout. The Justfile passes the flags itself (and `--skipParentCfg`, so it
+## does not read this file); the `repro` graph's compiles read this file, so
+## this is where they get the same gate. A usage spelled differently from its
+## declaration is a compile error either way.
+switch("styleCheck", "usages")
+switch("styleCheck", "error")

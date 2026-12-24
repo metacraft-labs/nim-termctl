@@ -2,10 +2,12 @@
 ##
 ## Recipe taxonomy:
 ##   * Top-level aggregates: `build`, `test`, `lint`, `format` / `fmt`.
-##   * `test` runs the *default* matrix point (orc + release + threads:on)
-##     for fast iteration. The full charter matrix lives under `test-all`
-##     and the per-axis recipes (`test-arc`, `test-asan`, etc.) -- those
-##     are what CI invokes per matrix cell.
+##   * `build` and `test` are `repro build` and `repro test`: the graph in
+##     `repro.nim` compiles and runs every test file in the three `test-orc`
+##     modes (orc + threads:on with -d:release, -d:debug, -d:danger). The
+##     full charter matrix lives under `test-all` and the per-axis recipes
+##     (`test-orc`, `test-arc`, `test-asan`, etc.), which call `nim`
+##     directly -- those are what CI invokes per matrix cell.
 ##   * Hermetic flags (`--skipParentCfg --skipUserCfg`) are baked into
 ##     `nim-flags` so every invocation gets the same isolation.
 ##   * `--skipParentCfg` also switches off the repo-root `config.nims`, which
@@ -31,15 +33,20 @@ nim-flags := "--skipParentCfg --skipUserCfg --styleCheck:usages --styleCheck:err
 # in the bash recipes.)
 nimcache := ".nimcache"
 
-# The ordered list of test files. Adding a new test_*.nim here gates it
-# on CI.
+# The ordered list of test files the direct `nim` recipes below run. A new
+# test_*.nim goes here AND in `repro.nim`, which is what `just test` runs.
 #
 # The =test_windows_*= files are gated with =when defined(windows)=:
 # on Linux they compile to a "skipped" suite (still a real compile) so
 # that the Linux matrix catches Windows-side regressions to test
 # scaffolding; on the `windows-latest` lane (=test-windows= recipe) the
 # guards drop and the real-stack assertions execute.
-tests := "tests/test_termctl_raw_mode_round_trip.nim tests/test_termctl_alt_screen_round_trip.nim tests/test_termctl_signal_safe_restore.nim tests/test_termctl_panic_safe_restore.nim tests/test_termctl_event_decode_corpus.nim tests/test_termctl_sigwinch_resize.nim tests/test_termctl_no_leaks.nim tests/test_api_invariants.nim tests/test_windows_signals_compile.nim tests/test_windows_ctrl_c_handler.nim tests/test_windows_window_resize.nim tests/test_nimcache_is_worktree_local.nim"
+# Three files drive POSIX-only machinery (signals, termios, openpty) and
+# import std/posix, so they cannot compile for Windows; every other file
+# adapts itself with `when defined(windows)` and runs on all platforms.
+posix-only-tests := "tests/test_termctl_key_reporting_restore.nim tests/test_termctl_extra_restore.nim tests/test_termctl_no_leaks.nim tests/test_termctl_sigwinch_any_thread.nim tests/test_graphics_pty_negotiation.nim"
+windows-runnable-tests := "tests/test_termctl_raw_mode_round_trip.nim tests/test_termctl_restore_from_any_thread.nim tests/test_termctl_alt_screen_round_trip.nim tests/test_termctl_signal_safe_restore.nim tests/test_termctl_panic_safe_restore.nim tests/test_termctl_event_decode_corpus.nim tests/test_termctl_sigwinch_resize.nim tests/test_api_invariants.nim tests/test_windows_signals_compile.nim tests/test_windows_ctrl_c_handler.nim tests/test_windows_window_resize.nim tests/test_nimcache_is_worktree_local.nim tests/test_sixel_encoder.nim tests/test_graphics_protocols.nim"
+tests := if os() == "windows" { windows-runnable-tests } else { "tests/test_termctl_raw_mode_round_trip.nim tests/test_termctl_alt_screen_round_trip.nim tests/test_termctl_signal_safe_restore.nim tests/test_termctl_panic_safe_restore.nim tests/test_termctl_key_reporting_restore.nim tests/test_termctl_restore_from_any_thread.nim tests/test_termctl_sigwinch_any_thread.nim tests/test_termctl_extra_restore.nim tests/test_termctl_event_decode_corpus.nim tests/test_termctl_sigwinch_resize.nim tests/test_termctl_no_leaks.nim tests/test_api_invariants.nim tests/test_windows_signals_compile.nim tests/test_windows_ctrl_c_handler.nim tests/test_windows_window_resize.nim tests/test_nimcache_is_worktree_local.nim tests/test_sixel_encoder.nim tests/test_graphics_protocols.nim tests/test_graphics_pty_negotiation.nim" }
 
 # Windows-only tests are now part of the main `tests` list (guarded with
 # `when defined(windows)`). The `windows-tests` variable is kept for
@@ -49,18 +56,19 @@ windows-tests := "tests/test_windows_ctrl_c_handler.nim tests/test_windows_windo
 
 # --- Default targets (per repo-requirements.md) ---
 
-# Build: compile every test file as a sanity check (no run).
+# Build: the repro graph. This library has no product binary, so a bare
+# `repro build` builds what its graph declares outside the `test` collection:
+# every test binary, in each of the three `test-orc` modes (release, debug,
+# danger). The graph is `repro.nim`.
 build:
-    @mkdir -p test-logs
-    @for t in {{tests}}; do \
-      echo "Building $t"; \
-      nim c {{nim-flags}} {{src-paths}} --mm:orc -d:release --threads:on \
-          --nimcache:{{nimcache}}/$(dirname $t)/$(basename $t .nim)_r \
-          -o:test-logs/$(basename $t .nim) $t 2>&1 | tee -a test-logs/build.log; \
-    done
+    repro build
 
-# Test: run the default matrix point (orc + release + threads:on).
-test: test-orc
+# Test: the repro graph's `test` collection, which compiles and runs every
+# test file in the three modes `test-orc` covers (orc + threads:on with
+# -d:release, -d:debug and -d:danger), under the same style gate (config.nims).
+# `test-orc` and the other matrix recipes below still call `nim` directly.
+test:
+    repro test
 
 # Lint: nim check + nixfmt --check.
 lint: lint-nim lint-nix
@@ -275,6 +283,16 @@ check-windows-cross:
         --nimcache:{{nimcache}}/$(dirname $t)/$(basename $t .nim)_check \
         $t 2>&1 | tee -a test-logs/check-windows-cross.log; \
     done
+    # `nim check` stops before C generation, so it cannot see a header path
+    # the C compiler will be handed. Generate the Windows C (no compiler is
+    # run) and refuse an `#include` whose last separator is a backslash: on
+    # a Linux host that is a path joined with the target's separator at
+    # compile time, which mingw on Linux cannot open.
+    @echo "[windows-cross-check] generated C include paths"
+    nim c {{nim-flags}} {{src-paths}} --os:windows --cpu:amd64 --mm:orc \
+      --threads:on --compileOnly \
+      --nimcache:{{nimcache}}/src/nim_termctl_windows_c src/nim_termctl.nim
+    ! grep -rn '#include "[^"]*\\[^"/\\]*"' {{nimcache}}/src/nim_termctl_windows_c
 
 # Native Windows lane - run on `windows-latest` in CI. Builds and runs
 # the Linux-portable test list AND the Windows-only signal tests.
@@ -292,3 +310,16 @@ test-windows:
         --nimcache:{{nimcache}}/$(dirname $t)/$(basename $t .nim)_r \
         -r $t 2>&1 | tee -a test-logs/windows.log; \
     done
+    @echo "[windows-control-ownership] original event controls and automatic owner lifetime"
+    nim c {{nim-flags}} {{src-paths}} --mm:orc -d:release --threads:on \
+        --nimcache:{{nimcache}}/tests/windows_ctrl_event_control_r \
+        -o:test-logs/windows_ctrl_event_control.exe tests/windows_ctrl_event_control.nim
+    nim c {{nim-flags}} {{src-paths}} --mm:orc -d:release --threads:on \
+        --nimcache:{{nimcache}}/tests/ctrl_owner_lifetime_controls_r \
+        -o:test-logs/ctrl_owner_lifetime_controls.exe tests/ctrl_owner_lifetime_controls.nim
+    pwsh -NoProfile -ExecutionPolicy Bypass -File ci/run-windows-control-probes.ps1 -OwnerImage test-logs/ctrl_owner_lifetime_controls.exe -EventImage test-logs/windows_ctrl_event_control.exe -MemoryManager orc -OutputDirectory test-logs
+
+# Entering the dev shell from another git repository must write nothing there.
+# Runs `nix develop`, so it is not part of the in-shell test recipes.
+test-dev-shell:
+    bash tests/test_dev_shell_writes_nothing_elsewhere.sh
