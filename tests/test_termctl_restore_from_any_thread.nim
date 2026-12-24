@@ -13,7 +13,8 @@
 ##
 ## No mocks: a forked child on a REAL pty turns the modes on from its main
 ## thread, starts a worker, then BLOCKS the signal on the main thread, so the
-## kernel can deliver it only to the worker. The parent reads what the child
+## kernel can deliver it only to the worker (SIGABRT and SIGSEGV, which a
+## thread takes for its own fault, are sent to the worker directly). The parent reads what the child
 ## told the terminal and checks the termios it left behind.
 
 when not compileOption("threads"):
@@ -81,20 +82,38 @@ else:
     inc CHECKS
     check(cond)
 
-  proc drain(master: cint; budgetMs = 3000): string =
-    ## Everything the child wrote, until EOF/EIO (the slave closed) or the
-    ## budget runs out.
+  const childBudgetMs = 60_000
+    ## How long a child may take to die. It ends itself after about 5 s when
+    ## no signal does; the rest is room for a loaded host and for valgrind,
+    ## under which a child has been seen to stay silent for over 3 s.
+
+  proc drainUntilExit(master: cint; pid: Pid; status: var cint): string =
+    ## Everything the child wrote, up to its death, and its wait status. The
+    ## end of the child is what ends the read: the parent holds the slave side
+    ## open (for the termios), so the master never reports EOF, and a period
+    ## of silence says only that the child is slow.
     var waited = 0
+    var exited = false
     var buf: array[4096, char]
-    while waited < budgetMs:
+    while true:
       var pfd = TPollfd(fd: master, events: POLLIN)
-      let r = poll(addr pfd, 1, 50)
-      if r > 0:
+      # Once the child is gone, all it wrote is already in the pty.
+      if poll(addr pfd, 1, (if exited: 0 else: 50)) > 0:
         let n = read(master, addr buf[0], buf.len)
         if n <= 0: break
         for i in 0 ..< n: result.add buf[i]
+      elif exited:
+        break
       else:
+        exited = waitpid(pid, status, WNOHANG) == pid
         waited += 50
+        if not exited and waited >= childBudgetMs:
+          checkpoint("the child was still alive after its budget; killed")
+          discard kill(pid, SIGKILL)
+          discard waitpid(pid, status, 0)
+          exited = true
+    if not exited:
+      discard waitpid(pid, status, 0)
 
   proc worker() {.thread.} =
     ## Takes the signal: the main thread blocks it.
@@ -140,15 +159,22 @@ else:
       var old: Sigset
       discard pthread_sigmask(SIG_BLOCK, only, old)
       discard posix.write(STDOUT_FILENO, cstring("<MARK>"), 6)
-      discard kill(getpid(), sig)
+      if sig in [SIGABRT, SIGSEGV]:
+        # Sent to the worker by name. A thread takes these for what it did
+        # itself (abort, a bad access), and `kill` would not reach the worker
+        # under ThreadSanitizer or valgrind: both keep them unblocked on host
+        # threads of their own, and the kernel may pick any thread that does
+        # not block the signal.
+        discard pthread_kill((if foreign: tid else: Pthread(th.handle)), sig)
+      else:
+        discard kill(getpid(), sig)
       # The worker's handler ends the process; the main thread only waits.
       for _ in 0 ..< 500:
         discard posix.usleep(10_000)
       discard posix.write(STDOUT_FILENO, cstring("<SURVIVED>"), 10)
       exitnow(0)
-    result.bytes = drain(master)
     var status: cint
-    discard waitpid(pid, status, 0)
+    result.bytes = drainUntilExit(master, pid, status)
     result.signalled = WIFSIGNALED(status)
     result.signal = (if result.signalled: WTERMSIG(status) else: 0)
     var post: Termios
