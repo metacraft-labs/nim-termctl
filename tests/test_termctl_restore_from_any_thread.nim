@@ -133,7 +133,7 @@ else:
   type ChildEnd = tuple[bytes: string, signalled: bool, signal: cint,
                         cooked: bool]
 
-  proc runChild(sig: cint; foreign = false): ChildEnd =
+  proc runChild(sig: cint; foreign = false; reinstall = false): ChildEnd =
     let (master, slave) = openPtyPair()
     var pre: Termios
     discard tcGetAttr(slave, addr pre)
@@ -147,6 +147,9 @@ else:
       var alt = enterAltScreen()
       var keys = enableKeyReporting(krmKitty)
       installCtrlCHandler(proc () {.gcsafe.} = discard)
+      if reinstall:
+        uninstallCtrlCHandler()
+        installCtrlCHandler(proc () {.gcsafe.} = discard)
       var th: Thread[void]
       var tid: Pthread
       if foreign:
@@ -205,6 +208,22 @@ else:
         ck tail.find(KittyPopSeq) < leave
         ck r.cooked
 
+  suite "the handlers are installed again after an uninstall":
+    for (sig, name) in [(SIGTERM, "SIGTERM"), (SIGABRT, "SIGABRT"),
+                        (SIGSEGV, "SIGSEGV")]:
+      test name & " still restores the terminal and ends the process":
+        let r = runChild(sig, reinstall = true)
+        checkpoint("bytes " & r.bytes.escape)
+        ck r.signalled
+        ck r.signal == sig
+        ck "<SURVIVED>" notin r.bytes
+        let tail = r.bytes.after("<MARK>")
+        ck tail.count(KittyPopSeq) == 1
+        let leave = tail.find("\e[?1049l")
+        ck leave >= 0
+        ck tail.find(KittyPopSeq) < leave
+        ck r.cooked
+
   when defined(linux):
     # Linux only: where the runtime emulates thread-local storage (macOS), a
     # thread it did not start cannot run Nim code that keeps a stack trace,
@@ -231,4 +250,4 @@ else:
   suite "restore from any thread - assertion tally":
     test "CHECKS":
       echo "CHECKS: ", CHECKS
-      check CHECKS == (5 + foreignCases) * 7
+      check CHECKS == (5 + 3 + foreignCases) * 7

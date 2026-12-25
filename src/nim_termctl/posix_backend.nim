@@ -472,6 +472,13 @@ proc onFatalSignal(sig: cint; info: ptr SigInfo; context: pointer) {.noconv.} =
     discard sigaction(sig, previous, nil)
     return
 
+proc isOurFatal(action: Sigaction): bool =
+  ## Whether `action` is this module's own fatal-signal handler.
+  if (action.sa_flags and SA_SIGINFO) == 0:
+    return false
+  let handler = action.sa_sigaction
+  cast[pointer](handler) == cast[pointer](onFatalSignal)
+
 proc onSuspend(sig: cint) {.noconv.}
   ## SIGTSTP — defined beside the SIGWINCH self-pipe it nudges.
 
@@ -503,7 +510,12 @@ proc installSignalHandlers() =
   discard sigemptyset(fatal.sa_mask)
   fatal.sa_flags = SA_SIGINFO
   for i, sig in FatalSignals:
-    discard sigaction(sig, fatal, addr gPreviousFatal[i])
+    # `uninstallCtrlCHandler` leaves these handlers in place, so a later install
+    # finds `onFatalSignal` itself. It is never its own previous action: the
+    # one saved at the first install stays, and the signal goes to it.
+    var previous = Sigaction()
+    if sigaction(sig, fatal, addr previous) == 0 and not isOurFatal(previous):
+      gPreviousFatal[i] = previous
 
 proc installCtrlCHandler*(callback: CtrlCallback) =
   ## POSIX-side parity surface for the Windows =installCtrlCHandler=. On
@@ -518,7 +530,8 @@ proc installCtrlCHandler*(callback: CtrlCallback) =
 
 proc uninstallCtrlCHandler*() =
   ## Drop the user callback and reset the SIG_DFL sigactions for the
-  ## four signals we manage. Intended for tests; production code rarely
+  ## four signals we manage. The fatal-signal handlers stay: a crash still
+  ## restores the terminal. Intended for tests; production code rarely
   ## needs to uninstall (process is exiting).
   gCtrlCallback = nil
   if not gSigHandlersInstalled: return
