@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Lint (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -45,6 +46,7 @@ jobs:
   # five legs, macOS included; so this workflow has no `just test` job of its
   # own. The charter matrix below calls `nim` directly, one cell per job.
   charter-matrix:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Charter (${{ matrix.mm }}/${{ matrix.mode }}/threads:${{ matrix.threads }}) (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -71,6 +73,7 @@ jobs:
           retention-days: 30
 
   sanitizers:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Sanitizer (${{ matrix.kind }})
     # Linux-only (clang sanitizers); mapped to the Linux AMD64 Nix class.
     runs-on: [self-hosted, linux, x64]
@@ -95,6 +98,7 @@ jobs:
           retention-days: 30
 
   valgrind:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Valgrind
     # Linux-only (valgrind); mapped to the Linux AMD64 Nix class.
     runs-on: [self-hosted, linux, x64]
@@ -118,6 +122,7 @@ jobs:
   # and type-checks the Windows code path. Catches Windows-side
   # regressions early without waiting on the (slower) Windows runner.
   check-windows-cross:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Check (Windows cross from Linux) (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -147,7 +152,7 @@ jobs:
 
   test-leaks-heavy:
     name: Heavy leak budgets (100k cycles)
-    if: github.ref == 'refs/heads/dev'
+    if: github.ref == 'refs/heads/dev' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # Linux-only leak-budget toolchain; mapped to the Linux AMD64 Nix class.
     runs-on: [self-hosted, linux, x64]
     steps:
@@ -167,6 +172,7 @@ jobs:
           retention-days: 30
 
   nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: nix build (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
