@@ -3,8 +3,10 @@
 ## Retina HiDPI normalization, DEC ?2026 sync output, and DEC ?1004 focus
 ## throttling.
 
-import std/[base64, os, sets, strutils, unittest]
+import std/[base64, os, sets, strutils, tempfiles, unittest]
 import nim_termctl
+when not defined(windows):
+  import std/posix
 
 proc makeRgba(w, h: int; f: proc (x, y: int): array[3, uint8]): seq[byte] =
   result = newSeq[byte](w * h * 4)
@@ -89,6 +91,39 @@ proc decodeSquareSixel(s: string): tuple[w, h: int, pixels: seq[array[3, int]]] 
       inc i
 
 suite "Graphics Protocols: 7-Tier Encoders":
+  when not defined(windows):
+    test "Tier 1: a temporary file that cannot be written in full is removed":
+      # No mock: the kernel refuses the write, by a limit on the size of files.
+      # Small payloads fail when the file is closed, large ones on the write.
+      const FileSizeLimit = cint(1) # RLIMIT_FSIZE on Linux, macOS and the BSDs
+      let dir = createTempDir("termctl-short-write-", "")
+      let hadTmp = existsEnv("TMPDIR")
+      let oldTmp = getEnv("TMPDIR")
+      putEnv("TMPDIR", dir)
+      var ignore, oldAction: Sigaction
+      ignore.sa_handler = SIG_IGN
+      discard sigemptyset(ignore.sa_mask)
+      check sigaction(SIGXFSZ, ignore, addr oldAction) == 0
+      var before: RLimit
+      check getrlimit(FileSizeLimit, before) == 0
+      var results: seq[string]
+      for (limit, size) in [(0, 100), (0, 9000), (4096, 5000), (4096, 100_000)]:
+        var tight = before
+        tight.rlim_cur = limit
+        discard setrlimit(FileSizeLimit, tight)
+        results.add createKittyTempFile(newSeq[byte](size))
+        discard setrlimit(FileSizeLimit, before)
+      var left: seq[string]
+      for (_, path) in walkDir(dir): left.add path
+      # The control: the same call without the limit.
+      let whole = createKittyTempFile(newSeq[byte](100_000))
+      let wholeSize = if whole.len > 0: getFileSize(whole) else: -1
+      discard sigaction(SIGXFSZ, oldAction, nil)
+      if hadTmp: putEnv("TMPDIR", oldTmp) else: delEnv("TMPDIR")
+      removeDir(dir)
+      check results == @["", "", "", ""]
+      check left.len == 0
+      check wholeSize == 100_000
 
   test "Official 297 Kitty diacritics table is unique, sorted, and round-trips":
     check KittyRowColDiacritics.len == 297
@@ -144,7 +179,16 @@ suite "Graphics Protocols: 7-Tier Encoders":
     let decodedPath = base64.decode(upTmp[semiIdx + 1 ..< stIdx])
     check decodedPath.contains("tty-graphics-protocol")
     check fileExists(decodedPath)
+    check readFile(decodedPath).len == 1024
+    when not defined(windows):
+      check getFilePermissions(decodedPath) == {fpUserRead, fpUserWrite}
+    # Each upload has a file of its own.
+    let second = createKittyTempFile(rgba)
+    check second.len > 0
+    check second != decodedPath
+    removeFile(second)
     removeFile(decodedPath)
+    check createKittyTempFile([]) == ""
 
     # POSIX shared-memory upload (`t=s`) on non-Windows when /dev/shm is available
     when not defined(windows):

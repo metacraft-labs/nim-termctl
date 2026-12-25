@@ -21,7 +21,7 @@
 ##
 ## Charter §1: value `object`s only, no `ref`, no raw `ptr` in public API.
 
-import std/[base64, os, strutils]
+import std/[base64, os, strutils, tempfiles]
 
 when not defined(windows):
   import std/posix
@@ -483,23 +483,33 @@ else:
 
 proc createKittyTempFile*(payload: openArray[byte]): string =
   ## Create a temporary file whose path contains `tty-graphics-protocol` so
-  ## Kitty automatically unlinks it after reading (`t=t`). Returns "" on error.
+  ## Kitty automatically unlinks it after reading (`t=t`). The file is created
+  ## exclusively, and on POSIX only its owner can read it. Returns "" on error,
+  ## and leaves no file then.
   if payload.len == 0:
     return ""
-  inc gUploadSeq
-  let dir = getTempDir()
-  let path = dir / ("tty-graphics-protocol-isonim-" & $getCurrentProcessId() &
-                    "-" & $gUploadSeq & ".bin")
+  var f: File
+  var path = ""
   try:
-    var f: File
-    if not open(f, path, fmWrite):
-      return ""
-    defer: close(f)
-    if payload.len > 0:
-      discard f.writeBuffer(unsafeAddr payload[0], payload.len)
-    path
+    (f, path) = createTempFile("tty-graphics-protocol-isonim-", ".bin")
   except CatchableError:
-    ""
+    return ""
+  var complete = false
+  try:
+    complete = f.writeBuffer(unsafeAddr payload[0], payload.len) == payload.len
+  except CatchableError:
+    discard
+  # Closing writes what is still buffered, and neither `flushFile` nor `close`
+  # reports a failure to do so: the size of the closed file tells.
+  f.close()
+  try:
+    complete = complete and getFileSize(path) == payload.len
+  except CatchableError:
+    complete = false
+  if complete:
+    return path
+  discard tryRemoveFile(path)
+  ""
 
 # ---------------------------------------------------------------------------
 # Tier 1 & Tier 2: Kitty Graphics Protocol (`KittyPlaceholder` & `KittyDirect`)
