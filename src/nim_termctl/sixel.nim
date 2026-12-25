@@ -28,7 +28,7 @@
 ## Pure Nim over values: no I/O, no `std/os`, so a caller compiled for the
 ## JavaScript backend can use it too.
 
-import std/[algorithm, math, sequtils, tables]
+import std/[algorithm, math, sequtils, strutils, tables]
 
 type
   SixelError* = object of CatchableError
@@ -51,11 +51,12 @@ type
 
   SixelStrip* = object
     ## One horizontal strip of a multi-DCS Sixel frame.
-    yPx*: int          ## Top pixel row (multiple of 6) in source image.
+    yPx*: int          ## Top pixel row in the source image: the top of a cell.
     heightPx*: int     ## Pixel height of this strip.
     rowOffset*: int    ## Cell row offset from anchorRow (yPx div cellPxH).
     hash*: uint64      ## FNV-1a content hash of raw RGBA strip bytes.
-    payload*: string   ## Complete unwrapped `\x1bP9;0q...\x1b\\` sequence.
+    payload*: string   ## Complete unwrapped `\x1bP9;0q...\x1b\\` sequence, or
+                       ## `\x1bP9;1q...` for one that continues a cell.
 
   SixelStripCache* = object
     ## Per-strip content-hash state for dirty-band delta Sixel updates.
@@ -63,6 +64,7 @@ type
     width*: int
     height*: int
     stripHeightPx*: int
+    cellPxH*: int
     mode*: SixelPaletteMode
 
 const
@@ -72,6 +74,8 @@ const
   SixelSquareIntroducer* = "\x1bP9;0q"
     ## P1=9 selects explicit 1:1 square pixel aspect ratio (mandatory for
     ## iTerm2 and DEC-strict decoders to avoid legacy 2:1 vertical stretch).
+  SixelContinuedIntroducer* = "\x1bP9;1q"
+    ## The same with P2=1: pixels the picture does not set stay as they are.
   SixelTerminator* = "\x1b\\"
   SixelDefaultStripHeight* = 120
     ## Default strip height in pixels (20 sixel bands, multiple of 6).
@@ -482,59 +486,90 @@ proc alignStripHeight(stripHeightPx: int): int {.inline.} =
   # Round down to a multiple of 6 pixels (1 sixel band = 6 rows).
   max(6, (h div 6) * 6)
 
+proc stripHeightFor(stripHeightPx, cellPxH: int): int =
+  ## The strip height to use: whole sixel bands and whole cells, so that a
+  ## strip ends where the next one can start. `stripHeightPx` rounded down to a
+  ## multiple of both, or the smallest multiple if that is taller.
+  let both = lcm(6, cellPxH)
+  max(both, (alignStripHeight(stripHeightPx) div both) * both)
+
+proc continuedInCell(payload: string; width, above, h: int): string =
+  ## `payload`, a strip of `h` rows, as the continuation of a cell: drawn from
+  ## the top of the cell with the first `above` rows (whole bands) left as
+  ## they are.
+  let shape = "\"1;1;" & $width & ";"
+  let head = SixelSquareIntroducer & shape & $h
+  doAssert payload.startsWith(head)
+  SixelContinuedIntroducer & shape & $(above + h) & repeat('-', above div 6) &
+    payload[head.len .. ^1]
+
 proc emitStripSubRange(rgba: openArray[byte]; width, height: int;
                        y0, h: int; curMode: SixelPaletteMode;
                        capBytes, effCellH: int;
                        outStrips: var seq[SixelStrip]) =
+  ## Append the strips for the `h` rows from `y0`, which is the top of a cell:
+  ## the cursor that places a strip can go nowhere else.
+  template add(rows: int; bytes: string) =
+    outStrips.add SixelStrip(
+      yPx: y0,
+      heightPx: rows,
+      rowOffset: y0 div effCellH,
+      hash: fnv1a64(rgba, y0 * width * 4, rows * width * 4),
+      payload: bytes
+    )
   let payload = encodeSixelNativeSlice(rgba, width, height, y0, h, curMode)
-  if payload.len > capBytes:
-    if h > 6:
-      let halfBands = max(1, (h div 6) div 2)
-      let firstH = halfBands * 6
-      emitStripSubRange(rgba, width, height, y0, firstH, curMode,
-                        capBytes, effCellH, outStrips)
-      emitStripSubRange(rgba, width, height, y0 + firstH, h - firstH, curMode,
-                        capBytes, effCellH, outStrips)
-      return
-    elif curMode notin {pmFast444}:
-      let compact = encodeSixelNativeSlice(rgba, width, height, y0, h,
-                                           pmFast444)
-      let hash = fnv1a64(rgba, y0 * width * 4, h * width * 4)
-      outStrips.add SixelStrip(
-        yPx: y0,
-        heightPx: h,
-        rowOffset: y0 div effCellH,
-        hash: hash,
-        payload: compact
-      )
-      return
-  let hash = fnv1a64(rgba, y0 * width * 4, h * width * 4)
-  outStrips.add SixelStrip(
-    yPx: y0,
-    heightPx: h,
-    rowOffset: y0 div effCellH,
-    hash: hash,
-    payload: payload
-  )
+  if payload.len <= capBytes:
+    add(h, payload)
+    return
+  if h > effCellH:
+    let cells = (h + effCellH - 1) div effCellH
+    let firstH = (cells div 2) * effCellH
+    emitStripSubRange(rgba, width, height, y0, firstH, curMode,
+                      capBytes, effCellH, outStrips)
+    emitStripSubRange(rgba, width, height, y0 + firstH, h - firstH, curMode,
+                      capBytes, effCellH, outStrips)
+    return
+  # One row of cells is over the limit: a strip for each of its bands, each
+  # drawn from the top of the cell.
+  var above = 0
+  while above < h:
+    let rows = min(6, h - above)
+    var band = encodeSixelNativeSlice(rgba, width, height, y0 + above, rows,
+                                      curMode)
+    # What the continuation adds: the empty bands, and a taller height.
+    if band.len + above div 6 + 8 > capBytes and curMode != pmFast444:
+      band = encodeSixelNativeSlice(rgba, width, height, y0 + above, rows,
+                                    pmFast444)
+    if above > 0:
+      band = continuedInCell(band, width, above, rows)
+    add(above + rows, band)
+    above += rows
 
 proc encodeSixelStrips*(rgba: openArray[byte]; width, height: int;
                         mode: SixelPaletteMode = pmFast666;
                         stripHeightPx: int = SixelDefaultStripHeight;
                         maxStripBytes: int = SixelMaxStripBytes;
                         cellPxH: int = 16): seq[SixelStrip] =
-  ## Split a frame into horizontal Sixel strips (multiple of 6px tall) so that
-  ## NO single DCS sequence exceeds `maxStripBytes` (default 256 KiB, safely
-  ## under tmux's 1 MiB input buffer cap). If a strip exceeds `maxStripBytes`,
-  ## it is automatically subdivided down to 6px bands (and stepped to 4x4x4 if
-  ## needed).
+  ## Split a frame into horizontal Sixel strips to keep each DCS sequence within
+  ## `maxStripBytes` (default 256 KiB, safely under tmux's 1 MiB input buffer
+  ## cap). A strip over it is subdivided down to 6px bands (and stepped to 4x4x4
+  ## if needed). A band is the smallest strip: that of a very wide picture can
+  ## exceed a small limit.
+  ##
+  ## Every strip starts at the top of a cell of `cellPxH` pixels, `rowOffset`
+  ## cells below the anchor. Its height is a multiple of `lcm(6, cellPxH)`:
+  ## `stripHeightPx` rounded down to one, or the smallest if that is taller.
+  ## A single row of cells over the limit becomes several strips at the same
+  ## `rowOffset`, to be written in order: each leaves the rows above its own as
+  ## they are (`SixelContinuedIntroducer`).
   if width <= 0 or height <= 0:
     raise newException(SixelError,
       "sixel: a picture needs a positive extent, got " & $width & "x" & $height)
   if rgba.len != width * height * 4:
     raise newException(SixelError, "sixel: " & $width & "x" & $height &
       " needs " & $(width * height * 4) & " bytes, got " & $rgba.len)
-  let baseH = alignStripHeight(stripHeightPx)
   let effCellH = max(1, cellPxH)
+  let baseH = stripHeightFor(stripHeightPx, effCellH)
   let capBytes = max(1024, maxStripBytes)
 
   var y = 0
@@ -549,6 +584,7 @@ proc reset*(cache: var SixelStripCache) =
   cache.width = 0
   cache.height = 0
   cache.stripHeightPx = 0
+  cache.cellPxH = 0
 
 proc emitSixelDelta*(rgba: openArray[byte]; width, height: int;
                      anchorCol, anchorRow: int;
@@ -560,11 +596,10 @@ proc emitSixelDelta*(rgba: openArray[byte]; width, height: int;
   ## Emit ONLY horizontal Sixel strips whose RGBA content hash changed since
   ## the previous frame stored in `cache`. Each emitted strip is positioned via
   ## explicit 1-based `CUP` (`\x1b[<row+1>;<col+1>H`) followed by an unwrapped
-  ## `\x1bP9;0q...\x1b\\` sequence.
+  ## `\x1bP9;0q...\x1b\\` sequence (`\x1bP9;1q...` for one that continues a cell).
   ##
-  ## To guarantee pixel-aligned row placement without band overlap, the strip
-  ## height defaults to a multiple of `lcm(6, cellPxH)` when `stripHeightPx`
-  ## aligns to cells, or uses `strip.rowOffset = strip.yPx div cellPxH`.
+  ## Every strip starts at the top of a cell; see `encodeSixelStrips` for its
+  ## height and for a row of cells that needs more than one strip.
   if width <= 0 or height <= 0:
     raise newException(SixelError,
       "sixel: a picture needs a positive extent, got " & $width & "x" & $height)
@@ -572,10 +607,12 @@ proc emitSixelDelta*(rgba: openArray[byte]; width, height: int;
     raise newException(SixelError, "sixel: " & $width & "x" & $height &
       " needs " & $(width * height * 4) & " bytes, got " & $rgba.len)
 
-  let alignedH = alignStripHeight(stripHeightPx)
   let effCellH = max(1, cellPxH)
+  let alignedH = stripHeightFor(stripHeightPx, effCellH)
+  let capBytes = max(1024, maxStripBytes)
   let geometryChanged = cache.width != width or cache.height != height or
-                        cache.stripHeightPx != alignedH or cache.mode != mode
+                        cache.stripHeightPx != alignedH or
+                        cache.cellPxH != effCellH or cache.mode != mode
 
   # Fast-path: compute per-strip hashes BEFORE encoding unchanged strips!
   var stripCount = (height + alignedH - 1) div alignedH
@@ -586,6 +623,7 @@ proc emitSixelDelta*(rgba: openArray[byte]; width, height: int;
     cache.width = width
     cache.height = height
     cache.stripHeightPx = alignedH
+    cache.cellPxH = effCellH
     cache.mode = mode
 
   result = ""
@@ -596,13 +634,11 @@ proc emitSixelDelta*(rgba: openArray[byte]; width, height: int;
     let hash = fnv1a64(rgba, y * width * 4, h * width * 4)
     if geometryChanged or cache.stripHashes[idx] != hash:
       cache.stripHashes[idx] = hash
-      let subStrips = encodeSixelStrips(
-        cropRgba(rgba, width, height, 0, y, width, h),
-        width, h, mode, alignedH, maxStripBytes, effCellH
-      )
+      var subStrips: seq[SixelStrip]
+      emitStripSubRange(rgba, width, height, y, h, mode, capBytes, effCellH,
+                        subStrips)
       for s in subStrips:
-        let absY = y + s.yPx
-        let targetRow = anchorRow + (absY div effCellH)
+        let targetRow = anchorRow + s.rowOffset
         result.add "\x1b["
         result.add $(targetRow + 1)
         result.add ";"

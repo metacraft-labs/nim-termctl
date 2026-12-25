@@ -18,7 +18,11 @@ proc makeRgba(w, h: int; f: proc (x, y: int): array[3, uint8]): seq[byte] =
       result[i + 3] = 255'u8
 
 proc decodeSquareSixel(s: string): tuple[w, h: int, pixels: seq[array[3, int]]] =
-  doAssert s.startsWith("\x1bP9;0q"), "expected P1=9 square-pixel introducer"
+  # P2=0, or P2=1 for a strip that leaves the pixels it does not set alone.
+  # Those are [-1, -1, -1] in the result.
+  doAssert s.startsWith("\x1bP9;0q") or s.startsWith("\x1bP9;1q"),
+    "expected P1=9 square-pixel introducer"
+  let keeps = s.startsWith("\x1bP9;1q")
   doAssert s.endsWith("\x1b\\"), "expected ST terminator"
   let body = s["\x1bP9;0q".len ..< s.len - 2]
   var i = 0
@@ -33,6 +37,8 @@ proc decodeSquareSixel(s: string): tuple[w, h: int, pixels: seq[array[3, int]]] 
   result.w = num(); inc i
   result.h = num()
   result.pixels = newSeq[array[3, int]](result.w * result.h)
+  if keeps:
+    for px in result.pixels.mitems: px = [-1, -1, -1]
   var palette: seq[array[3, int]] = @[]
   var color = 0
   var x = 0
@@ -216,9 +222,13 @@ suite "Graphics Protocols: 7-Tier Encoders":
                                    stripHeightPx = 48, maxStripBytes = 8192,
                                    cellPxH = 16)
     check strips.len >= 2
+    var lastRow = -1
     for st in strips:
       check st.payload.len <= 8192
-      check st.payload.startsWith("\x1bP9;0q")
+      # Only a further strip of the same row of cells leaves pixels as they are.
+      check st.payload.startsWith(if st.rowOffset == lastRow: "\x1bP9;1q"
+                                  else: "\x1bP9;0q")
+      lastRow = st.rowOffset
 
     # Dirty-band delta cache: identical frame emits 0 bytes; 1-strip edit emits only 1 strip
     # 36px tall with 18px stripHeight (multiple of 6) and 18px cell height -> 2 exact strips
@@ -237,6 +247,80 @@ suite "Graphics Protocols: 7-Tier Encoders":
                             cellPxH = 18, cache = cache, stripHeightPx = 18)
     check d3.count("\x1bP9;0q") == 1
     check d3.startsWith("\x1b[5;3H\x1bP9;0q") # anchorRow=3 + rowOffset=1 -> 1-based row 5
+
+  test "Tier 3: a new cell height repaints the whole Sixel picture":
+    let frame = makeRgba(12, 48, proc (x, y: int): array[3, uint8] =
+      [uint8(y * 5), 0, 0])
+    var cache: SixelStripCache
+    proc emit(cellH: int): string =
+      emitSixelDelta(frame, 12, 48, anchorCol = 0, anchorRow = 0,
+                     cellPxH = cellH, cache = cache, stripHeightPx = 48)
+    check emit(16).len > 0
+    check emit(16).len == 0
+    # 48 rows are a strip for either height, so only the cells differ.
+    check emit(24).len > 0
+
+  test "Tier 3: every Sixel strip is painted on the pixel rows it shows":
+    # The cursor can only be put on the top of a cell, so a strip shows the
+    # right rows only if its first one is a cell's first row. The picture is
+    # put together again from the emitted bytes alone, at the rows the cursor
+    # moves name, and compared with one encoded as a whole.
+    const w = 12
+    const anchorRow = 3
+    proc painted(s: string; cellH, h: int): seq[array[3, int]] =
+      result = newSeq[array[3, int]](w * h)
+      for px in result.mitems: px = [-1, -1, -1]
+      var at = 0
+      while at < s.len:
+        doAssert s[at .. at + 1] == "\x1b["
+        let moveEnd = s.find('H', at)
+        let row = parseInt(s[at + 2 ..< s.find(';', at)]) - 1 - anchorRow
+        let dcsEnd = s.find("\x1b\\", moveEnd)
+        let strip = decodeSquareSixel(s[moveEnd + 1 .. dcsEnd + 1])
+        for y in 0 ..< strip.h:
+          for x in 0 ..< w:
+            if strip.pixels[y * w + x] != [-1, -1, -1]:
+              result[(row * cellH + y) * w + x] = strip.pixels[y * w + x]
+        at = dcsEnd + 2
+    for cellH in [1, 7, 12, 16, 17, 18, 20, 23, 34, 125]:
+      for (h, capBytes) in [(300, SixelMaxStripBytes), (300, 1024), (121, 1024)]:
+        checkpoint("cell height " & $cellH & ", picture height " & $h &
+                   ", strip limit " & $capBytes)
+        # Values of the 6x6x6 cube, so that either palette path is exact.
+        var frame = makeRgba(w, h, proc (x, y: int): array[3, uint8] =
+          [uint8((y mod 6) * 51), uint8(((y div 6) mod 6) * 51),
+           uint8(((y div 36 + x) mod 6) * 51)])
+        let whole = decodeSquareSixel(encodeSixelNative(frame, w, h)).pixels
+        var cache: SixelStripCache
+        let first = emitSixelDelta(frame, w, h, anchorCol = 0,
+                                   anchorRow = anchorRow, cellPxH = cellH,
+                                   cache = cache, maxStripBytes = capBytes)
+        check painted(first, cellH, h) == whole
+        var separate = ""
+        for s in encodeSixelStrips(frame, w, h, maxStripBytes = capBytes,
+                                   cellPxH = cellH):
+          check s.yPx == s.rowOffset * cellH
+          check s.payload.len <= capBytes
+          separate.add "\x1b[" & $(anchorRow + s.rowOffset + 1) & ";1H" & s.payload
+        check separate == first
+        # One changed pixel: the picture is right again after the update alone.
+        frame[(h - 1) * w * 4] = 255 - frame[(h - 1) * w * 4]
+        let update = emitSixelDelta(frame, w, h, anchorCol = 0,
+                                    anchorRow = anchorRow, cellPxH = cellH,
+                                    cache = cache, maxStripBytes = capBytes)
+        check painted(first & update, cellH, h) ==
+          decodeSquareSixel(encodeSixelNative(frame, w, h)).pixels
+    # The same through the call an application makes.
+    let caps = TerminalCaps(tier: gtSixelNative, isTty: true,
+                            cellPxW: 8, cellPxH: 16,
+                            sixelCellPxW: 8, sixelCellPxH: 16)
+    let tall = makeRgba(w, 300, proc (x, y: int): array[3, uint8] =
+      [uint8((y mod 6) * 51), uint8(((y div 6) mod 6) * 51), 0])
+    let drawn = drawImageForCaps(Image(bytes: tall, format: sfRgba, width: w,
+                                       height: 300), caps,
+                                 ImagePlacement(row: anchorRow))
+    check painted(drawn, 16, 300) ==
+      decodeSquareSixel(encodeSixelNative(tall, w, 300)).pixels
 
   test "Tier 4: ITerm2Direct emits cell-unit width/height + valid PNG":
     let retinaRgba = makeRgba(28, 34, proc (x, y: int): array[3, uint8] =
