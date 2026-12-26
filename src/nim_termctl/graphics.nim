@@ -497,15 +497,14 @@ proc createKittyTempFile*(payload: openArray[byte]): string =
   var complete = false
   try:
     complete = f.writeBuffer(unsafeAddr payload[0], payload.len) == payload.len
-  except CatchableError:
-    discard
-  # Closing writes what is still buffered, and neither `flushFile` nor `close`
-  # reports a failure to do so: the size of the closed file tells.
-  f.close()
-  try:
-    complete = complete and getFileSize(path) == payload.len
+    # `flushFile` does not report a failed write, so ask the system how long
+    # the open file is. It is asked by handle: the path is not looked up
+    # again.
+    f.flushFile()
+    complete = complete and getFileInfo(f).size == payload.len
   except CatchableError:
     complete = false
+  f.close()
   if complete:
     return path
   discard tryRemoveFile(path)
