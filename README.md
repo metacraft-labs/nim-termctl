@@ -59,4 +59,11 @@ is the load-bearing path. Windows backend is a documented stub with
 record input decoding ship in a follow-up alongside `nim-pty`'s Windows
 backend.
 
+On POSIX the emergency restore tracks at most eight distinct terminals
+(`TerminalHoldCapacity`). Enabling raw mode, the alternate screen, mouse
+capture, bracketed paste, focus reporting or key reporting on a ninth
+terminal raises `TermctlError` and leaves that terminal unchanged. Two
+descriptors of the same tty count as one terminal, including `/dev/tty`
+and descriptor 0 when both name the controlling terminal.
+
 License: MIT.
