@@ -44,9 +44,9 @@ nimcache := ".nimcache"
 # Three files drive POSIX-only machinery (signals, termios, openpty) and
 # import std/posix, so they cannot compile for Windows; every other file
 # adapts itself with `when defined(windows)` and runs on all platforms.
-posix-only-tests := "tests/test_termctl_key_reporting_restore.nim tests/test_termctl_extra_restore.nim tests/test_termctl_no_leaks.nim tests/test_termctl_sigwinch_any_thread.nim tests/test_graphics_pty_negotiation.nim"
+posix-only-tests := "tests/test_termctl_key_reporting_restore.nim tests/test_termctl_extra_restore.nim tests/test_termctl_no_leaks.nim tests/test_termctl_sigwinch_any_thread.nim tests/test_graphics_pty_negotiation.nim tests/test_termctl_end_of_input.nim"
 windows-runnable-tests := "tests/test_termctl_raw_mode_round_trip.nim tests/test_termctl_restore_from_any_thread.nim tests/test_termctl_alt_screen_round_trip.nim tests/test_termctl_signal_safe_restore.nim tests/test_termctl_panic_safe_restore.nim tests/test_termctl_event_decode_corpus.nim tests/test_termctl_sigwinch_resize.nim tests/test_api_invariants.nim tests/test_windows_signals_compile.nim tests/test_windows_ctrl_c_handler.nim tests/test_windows_window_resize.nim tests/test_nimcache_is_worktree_local.nim tests/test_sixel_encoder.nim tests/test_graphics_protocols.nim"
-tests := if os() == "windows" { windows-runnable-tests } else { "tests/test_termctl_raw_mode_round_trip.nim tests/test_termctl_alt_screen_round_trip.nim tests/test_termctl_signal_safe_restore.nim tests/test_termctl_panic_safe_restore.nim tests/test_termctl_key_reporting_restore.nim tests/test_termctl_restore_from_any_thread.nim tests/test_termctl_sigwinch_any_thread.nim tests/test_termctl_extra_restore.nim tests/test_termctl_event_decode_corpus.nim tests/test_termctl_sigwinch_resize.nim tests/test_termctl_no_leaks.nim tests/test_api_invariants.nim tests/test_windows_signals_compile.nim tests/test_windows_ctrl_c_handler.nim tests/test_windows_window_resize.nim tests/test_nimcache_is_worktree_local.nim tests/test_sixel_encoder.nim tests/test_graphics_protocols.nim tests/test_graphics_pty_negotiation.nim" }
+tests := if os() == "windows" { windows-runnable-tests } else { "tests/test_termctl_raw_mode_round_trip.nim tests/test_termctl_alt_screen_round_trip.nim tests/test_termctl_signal_safe_restore.nim tests/test_termctl_panic_safe_restore.nim tests/test_termctl_key_reporting_restore.nim tests/test_termctl_restore_from_any_thread.nim tests/test_termctl_sigwinch_any_thread.nim tests/test_termctl_extra_restore.nim tests/test_termctl_event_decode_corpus.nim tests/test_termctl_sigwinch_resize.nim tests/test_termctl_no_leaks.nim tests/test_api_invariants.nim tests/test_windows_signals_compile.nim tests/test_windows_ctrl_c_handler.nim tests/test_windows_window_resize.nim tests/test_nimcache_is_worktree_local.nim tests/test_sixel_encoder.nim tests/test_graphics_protocols.nim tests/test_graphics_pty_negotiation.nim tests/test_termctl_end_of_input.nim" }
 
 # Windows-only tests are now part of the main `tests` list (guarded with
 # `when defined(windows)`). The `windows-tests` variable is kept for
@@ -246,12 +246,15 @@ clean:
 bench:
     @echo "nim-termctl has no benchmarks yet - perf work lands with M9/M10."
 
-# Run the smoke example to make sure the README stays accurate.
+# Compile the README quick-example itself so the documented event loop
+# stays a real program (`pollEvent` takes the reader).
 test-readme:
     @mkdir -p test-logs
+    @awk 'BEGIN { p=0 } /^```nim$/ { p=1; next } /^```$/ { if (p) exit } p { print }' \
+      README.md > test-logs/readme_example.nim
     nim check {{nim-flags}} {{src-paths}} --mm:orc \
-      --nimcache:{{nimcache}}/tests/smoke_check \
-      tests/smoke.nim 2>&1 | tee test-logs/readme.log
+      --nimcache:{{nimcache}}/tests/readme_example_check \
+      test-logs/readme_example.nim 2>&1 | tee test-logs/readme.log
 
 # --- Windows lane ---
 #

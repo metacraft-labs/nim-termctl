@@ -12,6 +12,7 @@ export cursor
 
 when defined(windows):
   import ./windows_backend
+  import ./event_reader
   export windows_backend
 else:
   import std/posix
@@ -130,50 +131,193 @@ proc size*(): tuple[cols, rows: int] {.inline.} =
 # position() - synchronous cursor-position query
 # ---------------------------------------------------------------------------
 #
-# Sends CSI 6n; reads stdin until it sees the response `ESC[<row>;<col>R`.
-# This is a blocking primitive and assumes raw mode is active (otherwise
-# the terminal driver echoes the response back as text). Callers that
-# need non-blocking position info should track moves themselves.
+# Same shape as the capability probe in capabilities.nim: send the query,
+# send a second query as an end marker (`DA1` / `CSI c`), and stop when
+# that marker arrives or the time limit expires. Raw mode must be active
+# so the replies arrive as bytes. The query consumes its own replies.
+# Other input stays in the `EventReader` passed to `position(er)`, or,
+# for `position()` with no reader, in a small per-thread buffer.
+
+const DefaultPositionTimeoutMs* = 500
+  ## Time limit for `position()`. Matches a local capability probe's
+  ## order of magnitude, with enough slack for a loaded host.
 
 when not defined(windows):
+  import std/[monotimes, oserrors, times]
   import std/posix as cposix
+  import ./event_reader
 
-  proc position*(): tuple[col, row: int] =
+  proc hasCompleteDa1(raw: string): bool =
+    var i = 0
+    while i + 3 <= raw.len:
+      if raw[i] == '\x1b' and raw[i + 1] == '[' and raw[i + 2] == '?':
+        var j = i + 3
+        while j < raw.len and raw[j] in {'0'..'9', ';'}:
+          inc j
+        if j < raw.len and raw[j] == 'c':
+          return true
+        i = j
+      else:
+        inc i
+    false
+
+  proc parseCursorReport(raw: string): tuple[ok: bool, col, row: int] =
+    var i = 0
+    while i + 3 < raw.len:
+      if raw[i] == '\x1b' and raw[i + 1] == '[':
+        var j = i + 2
+        while j < raw.len and raw[j] in {'0'..'9', ';'}:
+          inc j
+        if j < raw.len and raw[j] == 'R' and j > i + 2:
+          let inner = raw[i + 2 ..< j]
+          let parts = inner.split(';')
+          if parts.len == 2:
+            try:
+              let row = parseInt(parts[0]) - 1
+              let col = parseInt(parts[1]) - 1
+              if row >= 0 and col >= 0:
+                return (true, col, row)
+            except CatchableError:
+              discard
+        i = j
+      else:
+        inc i
+    (false, 0, 0)
+
+  proc leftoverWithoutQueryReplies(raw: string): seq[byte] =
+    ## Drop complete cursor reports (`CSI ... R`) and DA1 replies
+    ## (`CSI ? ... c`). Everything else, including a partial CSI at the
+    ## end of `raw`, stays in arrival order.
+    var i = 0
+    while i < raw.len:
+      if raw[i] == '\x1b' and i + 1 < raw.len and raw[i + 1] == '[':
+        var j = i + 2
+        let priv = j < raw.len and raw[j] == '?'
+        if priv: inc j
+        while j < raw.len and raw[j] in {'0'..'9', ';'}:
+          inc j
+        if j < raw.len and raw[j] == 'R' and not priv and j > i + 2:
+          i = j + 1
+          continue
+        if j < raw.len and raw[j] == 'c' and priv:
+          i = j + 1
+          continue
+        if j >= raw.len:
+          while i < raw.len:
+            result.add byte(raw[i])
+            inc i
+          return
+      result.add byte(raw[i])
+      inc i
+
+  proc readFdChunk(fd: cint; dst: var string; timeoutMs: int): bool =
+    ## Wait up to `timeoutMs` for `fd`, then append whatever `read`
+    ## returns. `EINTR` and `EAGAIN` retry until the slice expires.
+    ## Returns false on end of input.
+    let sliceDeadline = getMonoTime() + initDuration(milliseconds = max(1, timeoutMs))
+    while getMonoTime() < sliceDeadline:
+      let remainingMs = max(1, int((sliceDeadline - getMonoTime()).inMilliseconds))
+      var pfd = cposix.TPollfd(fd: fd, events: cposix.POLLIN, revents: 0)
+      let rc = cposix.poll(addr pfd, cposix.Tnfds(1), cint(min(remainingMs, 10)))
+      if rc < 0:
+        let e = osLastError()
+        if cint(e) == cposix.EINTR: continue
+        return true
+      if rc == 0:
+        continue
+      if (pfd.revents and (cposix.POLLIN or cposix.POLLHUP or cposix.POLLERR)) == 0:
+        continue
+      var chunk: array[512, byte]
+      let n = cposix.read(fd, addr chunk[0], chunk.len)
+      if n > 0:
+        for k in 0 ..< int(n):
+          dst.add char(chunk[k])
+        return true
+      if n == 0:
+        return false
+      let e = osLastError()
+      if cint(e) == cposix.EINTR or cint(e) == cposix.EAGAIN or
+          cint(e) == cposix.EWOULDBLOCK:
+        continue
+      if cint(e) == cposix.EIO:
+        return false
+      return true
+    true
+
+  proc queryCursor(fd: cint; timeoutMs: int): tuple[raw: string, hungUp: bool] =
+    writeStdout(deviceStatusReportSeq())
+    writeStdout("\x1b[c")
+
+    let deadline = getMonoTime() + initDuration(milliseconds = max(10, timeoutMs))
+    var rawBuf = ""
+    var hungUp = false
+
+    while getMonoTime() < deadline:
+      let remainingMs = max(1, int((deadline - getMonoTime()).inMilliseconds))
+      let alive = readFdChunk(fd, rawBuf, min(remainingMs, 10))
+      if not alive:
+        hungUp = true
+        break
+      if hasCompleteDa1(rawBuf):
+        discard readFdChunk(fd, rawBuf, 2)
+        break
+    (rawBuf, hungUp)
+
+  proc finishPosition(rawBuf: string; hungUp: bool): tuple[col, row: int] =
+    let parsed = parseCursorReport(rawBuf)
+    if parsed.ok:
+      return (col: parsed.col, row: parsed.row)
+    if hungUp:
+      raise newException(TermctlError, "position: end of input before cursor report")
+    raise newException(TermctlError, "position: cursor report timed out")
+
+  proc position*(timeoutMs: int = DefaultPositionTimeoutMs): tuple[col, row: int] =
     ## Returns the current cursor position (0-based). Raw mode must be
     ## active for the reply to come through as raw bytes rather than
     ## being echoed.
-    writeStdout(deviceStatusReportSeq())
-    var buf: array[64, byte]
-    var i = 0
-    var seenEsc = false
-    var s = ""
-    while i < buf.len:
-      let n = cposix.read(STDIN_FILENO, addr buf[i], 1)
-      if n <= 0: break
-      let ch = char(buf[i])
-      if not seenEsc:
-        if ch == '\x1b': seenEsc = true
-      else:
-        s.add ch
-        if ch == 'R': break
-      inc i
-    # Expect "[<row>;<col>R"
-    if s.len < 4 or s[0] != '[' or s[^1] != 'R':
-      return (col: 0, row: 0)
-    let inner = s[1 .. s.len - 2]
-    let parts = inner.split(';')
-    if parts.len != 2:
-      return (col: 0, row: 0)
-    try:
-      let row = parseInt(parts[0]) - 1
-      let col = parseInt(parts[1]) - 1
-      result = (col: col, row: row)
-    except CatchableError:
-      result = (col: 0, row: 0)
+    ##
+    ## Sends `CSI 6 n` and then `CSI c` (DA1) as the end marker, the
+    ## same pairing the capability probe uses so a terminal that ignores
+    ## the cursor query still finishes. Waits at most `timeoutMs`.
+    ## Raises `TermctlError` when the report does not arrive, matching
+    ## `size()` and the other failing queries in this module.
+    ##
+    ## The cursor report and the DA1 reply are consumed here. Other
+    ## bytes stay available to `pollEvent` / `readEvent` on stdin, in
+    ## arrival order. Because this overload has no reader, those bytes
+    ## are kept in a per-thread buffer of at most `HeldInputLimit`
+    ## bytes. A later reader on the same open file receives them.
+    ## Bytes past the cap are dropped. Prefer `position(er)` when a
+    ## reader is already open: leftover input then stays in that reader.
+    let queried = queryCursor(STDIN_FILENO, timeoutMs)
+    let leftover = leftoverWithoutQueryReplies(queried.raw)
+    if leftover.len > 0:
+      stashHeldInput(STDIN_FILENO, leftover)
+    finishPosition(queried.raw, queried.hungUp)
+
+  proc position*(er: var EventReader;
+                 timeoutMs: int = DefaultPositionTimeoutMs): tuple[col, row: int] =
+    ## Same query as `position()`, but leftover input is fed back into
+    ## `er` instead of the per-thread buffer. The cursor report and DA1
+    ## reply are consumed here and never stored on the reader.
+    let queried = queryCursor(er.fd, timeoutMs)
+    let leftover = leftoverWithoutQueryReplies(queried.raw)
+    if leftover.len > 0:
+      feedBytes(er, leftover)
+    finishPosition(queried.raw, queried.hungUp)
 else:
-  proc position*(): tuple[col, row: int] =
-    ## Windows: query via the console screen buffer info.
+  proc position*(timeoutMs: int = DefaultPositionTimeoutMs): tuple[col, row: int] =
+    ## Windows: query via the console screen buffer info. `timeoutMs` is
+    ## accepted so the signature matches POSIX; the buffer query does
+    ## not wait on a reply stream.
+    discard timeoutMs
     cursorPositionFromBuffer()
+
+  proc position*(er: var EventReader;
+                 timeoutMs: int = DefaultPositionTimeoutMs): tuple[col, row: int] =
+    ## Windows: same buffer query as `position()`. `er` is unused.
+    discard er
+    position(timeoutMs)
 
 # ---------------------------------------------------------------------------
 # Style emission - thin wrappers

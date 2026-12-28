@@ -210,6 +210,8 @@ const posixOnlyTestSpecs: seq[TermctlTestSpec] = @[
     binary: "build/test-bin/test_termctl_sigwinch_any_thread"),
   TermctlTestSpec(source: "tests/test_graphics_pty_negotiation.nim",
     binary: "build/test-bin/test_graphics_pty_negotiation"),
+  TermctlTestSpec(source: "tests/test_termctl_end_of_input.nim",
+    binary: "build/test-bin/test_termctl_end_of_input"),
 ]
 
 package nim_termctl:
