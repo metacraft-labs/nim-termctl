@@ -330,6 +330,38 @@ else:
     doAssert not waited.timedOut, "position() / leftover-key read hung"
     doAssert childSucceeded(waited), "typed keys around the report were lost or position failed"
 
+  proc casePositionReaderKeepsTypedKeys() =
+    let (master, slave) = openPtyPair()
+    let pid = fork()
+    doAssert pid >= 0
+    if pid == 0:
+      discard close(master)
+      discard dup2(slave, STDIN_FILENO)
+      discard dup2(slave, STDOUT_FILENO)
+      var raw = enableRawMode()
+      var er = newEventReader()
+      let pos = position(er)
+      doAssert pos.col == 2 and pos.row == 4, "got col=" & $pos.col & " row=" & $pos.row
+      doAssert heldInputPending() == 0, "position(er) must not use the per-thread buffer"
+      let q = pollEvent(er, initDuration(milliseconds = 300))
+      doAssert q.isSome, "key typed before the report must remain in the reader"
+      doAssert q.get().key.rune == Rune('q')
+      let a = pollEvent(er, initDuration(milliseconds = 300))
+      doAssert a.isSome, "key typed after the report must remain in the reader"
+      doAssert a.get().key.rune == Rune('a')
+      disableRawMode(raw)
+      quit(0)
+    discard close(slave)
+    let query = drainMaster(master, 800)
+    doAssert query.contains("\x1b[6n"), "position(er) did not send CSI 6n"
+    writeAll(master, "q\x1b[5;3Ra")
+    if query.contains("\x1b[c"):
+      writeAll(master, "\x1b[?1;2c")
+    let waited = waitChild(pid, PositionWaitMs)
+    discard close(master)
+    doAssert not waited.timedOut, "position(er) / leftover-key read hung"
+    doAssert childSucceeded(waited), "typed keys around the report were lost from the reader"
+
   proc replyUntilChildDone(master: cint; pid: Pid; timeoutMs: int): tuple[exited, timedOut: bool; status: cint] =
     ## Answer every `CSI 6 n` / `CSI c` pair until `pid` exits.
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
@@ -478,6 +510,8 @@ else:
     test "keys typed around the report stay available in order":
       check childSucceeded(runChild(casePositionKeepsTypedKeys))
 
+    test "position(er) leaves typed keys in that reader":
+      check childSucceeded(runChild(casePositionReaderKeepsTypedKeys))
 
     test "thousand position() calls leave the held buffer empty":
       casePositionThousandTimesBounded()

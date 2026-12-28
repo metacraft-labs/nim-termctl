@@ -42,41 +42,89 @@ type
 proc `=copy`*(dest: var EventReader; src: EventReader) {.error.}
 
 when not defined(windows):
-  type
-    InputHold = object
-      fd: cint
-      bytes: seq[byte]
+  const HeldInputLimit* = 4096
+    ## Cap on leftover bytes `position()` may keep for a later reader on
+    ## this thread. Query replies are not stored here.
 
-  # Bytes `position()` read while waiting for the cursor report. The next
-  # `EventReader` on the same fd feeds them before reading the descriptor
-  # again, so keys typed around the report stay available in order.
-  var heldInput: seq[InputHold] = @[]
+  # Per-thread leftover from `position()` when the caller did not pass an
+  # `EventReader`. A `{.thread.}` worker never touches another thread's
+  # buffer, and the storage is a fixed array so polling stays GC-safe.
+  # The stash is tied to the open file (`st_dev` / `st_ino` / `st_rdev`),
+  # not to the descriptor number, so `dup2` of another terminal onto the
+  # same fd cannot deliver the previous terminal's keys.
+  var heldValid {.threadvar.}: bool
+  var heldFd {.threadvar.}: cint
+  var heldDev {.threadvar.}: Dev
+  var heldIno {.threadvar.}: Ino
+  var heldRdev {.threadvar.}: Dev
+  var heldLen {.threadvar.}: int
+  var heldBytes {.threadvar.}: array[HeldInputLimit, byte]
+
+  proc fdIdentity(fd: cint; dev: var Dev; ino: var Ino; rdev: var Dev): bool =
+    var st: Stat
+    if fstat(fd, st) != 0:
+      return false
+    dev = st.st_dev
+    ino = st.st_ino
+    rdev = st.st_rdev
+    true
+
+  proc heldMatches(fd: cint): bool =
+    if not heldValid or heldFd != fd or heldLen <= 0:
+      return false
+    var dev: Dev
+    var ino: Ino
+    var rdev: Dev
+    if not fdIdentity(fd, dev, ino, rdev):
+      return false
+    dev == heldDev and ino == heldIno and rdev == heldRdev
+
+  proc clearHeld() =
+    heldValid = false
+    heldLen = 0
+    heldFd = -1
 
   proc stashHeldInput*(fd: cint; bytes: openArray[byte]) =
-    ## Remember `bytes` as the next input on `fd`. Used by `position()`.
+    ## Remember leftover real input from `position()` for `fd` on this
+    ## thread. Query replies must already have been stripped. Excess
+    ## past `HeldInputLimit` is dropped.
     if bytes.len == 0: return
-    for i in 0 ..< heldInput.len:
-      if heldInput[i].fd == fd:
-        for b in bytes: heldInput[i].bytes.add b
-        return
-    var slot = InputHold(fd: fd, bytes: @[])
-    for b in bytes: slot.bytes.add b
-    heldInput.add slot
+    var dev: Dev
+    var ino: Ino
+    var rdev: Dev
+    if not fdIdentity(fd, dev, ino, rdev):
+      return
+    if not heldMatches(fd):
+      clearHeld()
+      heldValid = true
+      heldFd = fd
+      heldDev = dev
+      heldIno = ino
+      heldRdev = rdev
+    for b in bytes:
+      if heldLen >= HeldInputLimit:
+        break
+      heldBytes[heldLen] = b
+      inc heldLen
 
   proc takeHeldInput(fd: cint): seq[byte] =
-    for i in 0 ..< heldInput.len:
-      if heldInput[i].fd == fd:
-        result = heldInput[i].bytes
-        heldInput.delete(i)
-        return
+    if not heldValid:
+      return
+    if not heldMatches(fd):
+      # Same descriptor number, different open file: drop the old keys.
+      if heldFd == fd:
+        clearHeld()
+      return
+    result = newSeq[byte](heldLen)
+    for i in 0 ..< heldLen:
+      result[i] = heldBytes[i]
+    clearHeld()
 
   proc heldInputPending*(fd: cint = STDIN_FILENO): int =
-    ## Bytes currently held back for `fd`. Tests use this to see whether
-    ## `position()` kept query replies or grew without bound.
-    for i in 0 ..< heldInput.len:
-      if heldInput[i].fd == fd:
-        return heldInput[i].bytes.len
-    0
+    ## Bytes currently held back for `fd` on this thread. Tests use this
+    ## to see whether `position()` kept query replies or grew without
+    ## bound.
+    if heldMatches(fd): heldLen else: 0
 
 proc newEventReader*(fd: cint = STDIN_FILENO): EventReader =
   result.parser = initParser()
