@@ -85,6 +85,20 @@ proc openSelfPipe(fds: var array[2, cint]): OSErrorCode =
 proc cClose(fd: cint): cint
   {.importc: "close", header: "<unistd.h>".}
 
+proc cDup(fd: cint): cint
+  {.importc: "dup", header: "<unistd.h>".}
+
+proc cSigaction(sig: cint; act: ptr Sigaction; old: ptr Sigaction): cint
+  {.importc: "sigaction", header: "<signal.h>".}
+  ## Query or change a signal action. `act` may be nil to read the
+  ## current action without installing a new one.
+
+proc tcGetSid(fd: cint): Pid
+  {.importc: "tcgetsid", header: "<termios.h>".}
+
+when defined(linux):
+  var TIOCGDEV {.importc, header: "<asm/ioctls.h>".}: culong
+
 proc cAtexit(fn: proc () {.cdecl.}): cint
   {.importc: "atexit", header: "<stdlib.h>".}
 
@@ -128,9 +142,17 @@ proc raiseOSError(ctx: string) {.noreturn.} =
 # Holds are counted per terminal, identified by `st_dev`+`st_ino` (or
 # `st_rdev` when both descriptors name the same character device), not
 # by the descriptor number. `enableRawMode(0)` and `enableRawMode(1)` on
-# one tty therefore share one save. The table holds at most
+# one tty therefore share one save. `/dev/tty` and descriptor 0 of the
+# controlling terminal share one hold as well: Linux `TIOCGDEV` reports
+# the same primary device for both, and elsewhere both answer `tcgetsid`
+# with this process's session. The table holds at most
 # `TerminalHoldCapacity` (8) distinct terminals; the ninth enable raises
 # `TermctlError` and changes nothing.
+#
+# Each slot keeps a duplicated descriptor that stays open for the signal
+# and exit restore. Explicit release uses the caller's descriptor, so a
+# nested `dup` that the caller later closes cannot strand the last
+# restore on a reused file.
 #
 # Alternate screen, mouse, paste and focus are counted per terminal the
 # same way. Key reporting is a stack: every Kitty push and every
@@ -178,7 +200,15 @@ type
     dev: Dev
     ino: Ino
     rdev: Dev
+    ttyDev: cuint
+      ## Linux `TIOCGDEV` of this terminal; 0 when unknown.
+    sid: Pid
+      ## `tcgetsid` of this terminal; -1 when it is not a session tty.
     rawFd: cint
+    keepFd: cint
+      ## Descriptor the signal path uses. `-1` until the slot owns one.
+    keepOwned: cint
+      ## 1 when `keepFd` is a `dup` this slot must close.
     rawHolds: cint
       ## Outstanding `RawMode` handles on this terminal. Published last.
     saved: Termios
@@ -268,8 +298,28 @@ proc storeHold(p: ptr cint; v: cint) {.inline.} =
 
 proc writeBytesSafe(fd: cint; buf: pointer; n: csize_t) =
   ## Async-signal-safe `write(2)` of a fixed buffer. Best-effort.
+  ## The descriptor is made non-blocking for the write so a stopped
+  ## terminal (Ctrl-S) cannot pin the restore, and a second signal is
+  ## not held until output resumes. `fcntl` and `write` are
+  ## async-signal-safe.
   if n == 0 or fd < 0: return
-  discard cWrite(fd, buf, n)
+  let savedErrno = errno
+  let fl = fcntl(fd, F_GETFL)
+  if fl >= 0:
+    discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
+  var off = 0
+  let bytes = cast[ptr UncheckedArray[char]](buf)
+  while off < int(n):
+    let w = cWrite(fd, addr bytes[off], n - csize_t(off))
+    if w > 0:
+      off += int(w)
+    elif w < 0 and errno == EINTR:
+      continue
+    else:
+      break
+  if fl >= 0:
+    discard fcntl(fd, F_SETFL, fl)
+  errno = savedErrno
 
 proc anyRawHeld(): bool =
   for i in 0 ..< RawTtyCap:
@@ -313,61 +363,121 @@ proc restoreNeeded(): bool =
       return true
   false
 
-proc sameTerminal(slot: TermSlot; dev: Dev; ino: Ino; rdev: Dev): bool =
+proc ttyDeviceOf(fd: cint): cuint =
+  when defined(linux):
+    var dev: cuint = 0
+    if cIoctl(fd, TIOCGDEV, addr dev) == 0:
+      return dev
+  0
+
+proc sessionOf(fd: cint): Pid =
+  let sid = tcGetSid(fd)
+  if sid < 0: Pid(-1) else: sid
+
+proc sameTerminal(slot: TermSlot; dev: Dev; ino: Ino; rdev: Dev;
+                  ttyDev: cuint; sid: Pid): bool =
   if slot.dev == dev and slot.ino == ino:
     return true
-  rdev != 0 and slot.rdev == rdev
+  if rdev != 0 and slot.rdev == rdev:
+    return true
+  if ttyDev != 0 and slot.ttyDev == ttyDev:
+    return true
+  if sid >= 0 and slot.sid == sid and sid == getsid(0):
+    return true
+  false
 
-proc identifyFd(fd: cint; dev: var Dev; ino: var Ino; rdev: var Dev): bool =
+proc identifyFd(fd: cint; dev: var Dev; ino: var Ino; rdev: var Dev;
+                ttyDev: var cuint; sid: var Pid): bool =
   var st: Stat
   if fstat(fd, st) != 0:
     return false
   dev = st.st_dev
   ino = st.st_ino
   rdev = st.st_rdev
+  ttyDev = ttyDeviceOf(fd)
+  sid = sessionOf(fd)
   true
+
+proc closeKeepFd(i: int) =
+  if i < 0: return
+  if gTerms[i].keepOwned != 0 and gTerms[i].keepFd >= 0:
+    discard cClose(gTerms[i].keepFd)
+  gTerms[i].keepFd = -1
+  gTerms[i].keepOwned = 0
+
+proc ensureKeepFd(i: int; fd: cint) =
+  ## Duplicate `fd` once per slot so the signal path still has a live
+  ## descriptor after the caller closes a nested `dup`.
+  if i < 0 or gTerms[i].keepFd >= 0:
+    return
+  let kept = cDup(fd)
+  if kept >= 0:
+    discard fcntl(kept, F_SETFD, FD_CLOEXEC)
+    gTerms[i].keepFd = kept
+    gTerms[i].keepOwned = 1
+  else:
+    gTerms[i].keepFd = fd
+    gTerms[i].keepOwned = 0
+
+proc restoreFd(i: int; fallback: cint): cint =
+  if i >= 0 and gTerms[i].keepFd >= 0:
+    return gTerms[i].keepFd
+  fallback
 
 proc findTermSlot(fd: cint): int =
   var dev: Dev
   var ino: Ino
   var rdev: Dev
-  let identified = identifyFd(fd, dev, ino, rdev)
+  var ttyDev: cuint
+  var sid: Pid
+  let identified = identifyFd(fd, dev, ino, rdev, ttyDev, sid)
   for i in 0 ..< RawTtyCap:
     if loadHold(addr gTerms[i].used) == 0:
       continue
-    if identified and sameTerminal(gTerms[i], dev, ino, rdev):
+    if identified and sameTerminal(gTerms[i], dev, ino, rdev, ttyDev, sid):
       return i
     if not identified and (gTerms[i].rawFd == fd or gTerms[i].altFd == fd or
         gTerms[i].mouseFd == fd or gTerms[i].pasteFd == fd or
-        gTerms[i].focusFd == fd):
+        gTerms[i].focusFd == fd or gTerms[i].keepFd == fd):
       return i
   -1
 
 proc allocTermSlot(fd: cint): int =
   var idx = findTermSlot(fd)
   if idx >= 0:
+    ensureKeepFd(idx, fd)
     return idx
   for i in 0 ..< RawTtyCap:
     if loadHold(addr gTerms[i].used) == 0 and not slotHeld(i):
       var dev: Dev
       var ino: Ino
       var rdev: Dev
-      if identifyFd(fd, dev, ino, rdev):
+      var ttyDev: cuint
+      var sid: Pid
+      if identifyFd(fd, dev, ino, rdev, ttyDev, sid):
         gTerms[i].dev = dev
         gTerms[i].ino = ino
         gTerms[i].rdev = rdev
+        gTerms[i].ttyDev = ttyDev
+        gTerms[i].sid = sid
       else:
         gTerms[i].dev = 0
         gTerms[i].ino = 0
         gTerms[i].rdev = 0
+        gTerms[i].ttyDev = 0
+        gTerms[i].sid = -1
       gTerms[i].rawFd = fd
+      gTerms[i].keepFd = -1
+      gTerms[i].keepOwned = 0
       storeHold(addr gTerms[i].used, 1)
+      ensureKeepFd(i, fd)
       return i
   -1
 
 proc maybeFreeSlot(i: int) =
   if i < 0: return
   if not slotHeld(i):
+    closeKeepFd(i)
     storeHold(addr gTerms[i].used, 0)
 
 proc installRestoreHooks()
@@ -402,34 +512,36 @@ proc restoreTerminalSafe() {.cdecl.} =
       var k = KeyHoldCap - 1
       while k >= 0:
         if loadHold(addr gTerms[i].keys[k].live) > 0:
+          let keyFd = restoreFd(i, gTerms[i].keys[k].fd)
           if gTerms[i].keys[k].mode == 1:
-            writeBytesSafe(gTerms[i].keys[k].fd, unsafeAddr kittyPopBytes[0],
+            writeBytesSafe(keyFd, unsafeAddr kittyPopBytes[0],
                            csize_t(kittyPopBytes.len))
           elif gTerms[i].keys[k].mode == 2:
-            writeBytesSafe(gTerms[i].keys[k].fd, unsafeAddr modifyOffBytes[0],
+            writeBytesSafe(keyFd, unsafeAddr modifyOffBytes[0],
                            csize_t(modifyOffBytes.len))
         dec k
     if gExtraRestoreLen > 0:
-      discard cWrite(STDOUT_FILENO, cast[pointer](addr gExtraRestore[0]),
+      writeBytesSafe(STDOUT_FILENO, addr gExtraRestore[0],
                      csize_t(gExtraRestoreLen))
     for i in 0 ..< RawTtyCap:
       if loadHold(addr gTerms[i].altHolds) > 0:
-        writeBytesSafe(gTerms[i].altFd, unsafeAddr altLeaveBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].altFd), unsafeAddr altLeaveBytes[0],
                        csize_t(altLeaveBytes.len))
       if loadHold(addr gTerms[i].mouseHolds) > 0:
-        writeBytesSafe(gTerms[i].mouseFd, unsafeAddr mouseLeaveBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].mouseFd), unsafeAddr mouseLeaveBytes[0],
                        csize_t(mouseLeaveBytes.len))
       if loadHold(addr gTerms[i].pasteHolds) > 0:
-        writeBytesSafe(gTerms[i].pasteFd, unsafeAddr pasteLeaveBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].pasteFd), unsafeAddr pasteLeaveBytes[0],
                        csize_t(pasteLeaveBytes.len))
       if loadHold(addr gTerms[i].focusHolds) > 0:
-        writeBytesSafe(gTerms[i].focusFd, unsafeAddr focusLeaveBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].focusFd), unsafeAddr focusLeaveBytes[0],
                        csize_t(focusLeaveBytes.len))
     writeBytesSafe(STDOUT_FILENO, unsafeAddr showCursorBytes[0],
                    csize_t(showCursorBytes.len))
     for i in 0 ..< RawTtyCap:
       if loadHold(addr gTerms[i].rawHolds) > 0:
-        discard tcSetAttr(gTerms[i].rawFd, TCSAFLUSH, addr gTerms[i].saved)
+        discard tcSetAttr(restoreFd(i, gTerms[i].rawFd), TCSAFLUSH,
+                          addr gTerms[i].saved)
     # Clear holds only after every undo, so a second signal still sees them.
     for i in 0 ..< RawTtyCap:
       for k in 0 ..< KeyHoldCap:
@@ -538,10 +650,43 @@ proc raiseHere(sig: cint): cint {.importc: "raise", header: "<signal.h>".}
   ## (tests/test_termctl_restore_from_any_thread.nim, on macOS).
   ## Async-signal-safe.
 
-proc onSignal(sig: cint) {.noconv.} =
-  ## Signal handler. Restore terminal state, dispatch the user's Ctrl-C
-  ## callback if one is registered, then re-raise the signal with the
-  ## default action so the process actually dies the way it would have.
+let RestoreSignals = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+  ## `let`, not `const`: on macOS these signals are C globals, not
+  ## compile-time constants.
+
+var
+  gPreviousRestore: array[RestoreSignals.len, Sigaction]
+  gPreviousTstp: Sigaction
+  gRestoreActionsSaved: bool
+
+proc isHandler(action: Sigaction): bool
+  ## Forward declaration: the restore handler calls this before the
+  ## definition beside the fatal-signal path.
+
+proc isIgnored(action: Sigaction): bool =
+  (action.sa_flags and SA_SIGINFO) == 0 and action.sa_handler == SIG_IGN
+
+proc previousRestoreAction(sig: cint): Sigaction =
+  for i, handled in RestoreSignals:
+    if handled == sig:
+      return gPreviousRestore[i]
+  Sigaction()
+
+proc callPrevious(sig: cint; previous: Sigaction; info: ptr SigInfo;
+                  context: pointer) =
+  ## Run the handler that was installed before us, once. Async-signal-safe
+  ## only to the extent that handler is.
+  if (previous.sa_flags and SA_SIGINFO) != 0:
+    let action = previous.sa_sigaction
+    action(sig, info, context)
+  elif previous.sa_handler != SIG_DFL and previous.sa_handler != SIG_IGN:
+    previous.sa_handler(sig)
+
+proc onSignal(sig: cint; info: ptr SigInfo; context: pointer) {.noconv.} =
+  ## Restore the terminal, dispatch the Ctrl-C callback, then hand the
+  ## signal to the action that was there before: an existing handler is
+  ## called once; the default action is re-raised so the exit status is
+  ## the signal's. An ignored signal never reaches this handler.
   let savedErrno = errno
   restoreTerminalSafe()
   errno = savedErrno
@@ -552,7 +697,10 @@ proc onSignal(sig: cint) {.noconv.} =
       cb()
     except CatchableError:
       discard
-  # Reset to default and re-raise so default action (terminate) runs.
+  let previous = previousRestoreAction(sig)
+  if isHandler(previous):
+    callPrevious(sig, previous, info, context)
+    return
   var sa = Sigaction()
   sa.sa_handler = SIG_DFL
   discard sigemptyset(sa.sa_mask)
@@ -715,16 +863,28 @@ proc installSignalHandlers() =
   if gSigHandlersInstalled: return
   gSigHandlersInstalled = true
   var sa = Sigaction()
-  sa.sa_handler = onSignal
+  sa.sa_sigaction = onSignal
   discard sigemptyset(sa.sa_mask)
-  sa.sa_flags = 0
-  discard sigaction(SIGINT, sa, nil)
-  discard sigaction(SIGTERM, sa, nil)
-  discard sigaction(SIGHUP, sa, nil)
-  discard sigaction(SIGQUIT, sa, nil)
+  sa.sa_flags = SA_SIGINFO
+  for i, sig in RestoreSignals:
+    var previous = Sigaction()
+    if cSigaction(sig, nil, addr previous) != 0:
+      continue
+    if not gRestoreActionsSaved:
+      gPreviousRestore[i] = previous
+    if isIgnored(previous):
+      continue
+    discard sigaction(sig, sa, nil)
+  gRestoreActionsSaved = true
   # A STOP (`kill -TSTP`, a job-control suspend): the terminal is given back
   # before the process stops, and taken again when it is continued.
-  installSuspendHandler()
+  # An ignored SIGTSTP stays ignored; an existing handler is left for
+  # `onSuspend` to call after the terminal is restored.
+  var previousStop = Sigaction()
+  if cSigaction(SIGTSTP, nil, addr previousStop) == 0:
+    gPreviousTstp = previousStop
+    if not isIgnored(previousStop):
+      installSuspendHandler()
   var fatal = Sigaction()
   # SA_SIGINFO: the previous action may want the siginfo and context, and
   # `onFatalSignal` passes on the ones the kernel gave it.
@@ -758,15 +918,10 @@ proc uninstallCtrlCHandler*() =
   gCtrlCallback = nil
   if not gSigHandlersInstalled: return
   gSigHandlersInstalled = false
-  var sa = Sigaction()
-  sa.sa_handler = SIG_DFL
-  discard sigemptyset(sa.sa_mask)
-  sa.sa_flags = 0
-  discard sigaction(SIGINT, sa, nil)
-  discard sigaction(SIGTERM, sa, nil)
-  discard sigaction(SIGHUP, sa, nil)
-  discard sigaction(SIGQUIT, sa, nil)
-  discard sigaction(SIGTSTP, sa, nil)
+  gRestoreActionsSaved = false
+  for i, sig in RestoreSignals:
+    discard sigaction(sig, gPreviousRestore[i], nil)
+  discard sigaction(SIGTSTP, gPreviousTstp, nil)
 
 proc ctrlEventReceived*(): bool {.inline.} =
   ## True if a Ctrl-C / SIGINT / SIGTERM handler has fired since the last
@@ -827,7 +982,7 @@ proc releaseRawHold(fd: cint) =
   # Last hold: restore first, then publish the slot as free, so a signal
   # that lands in between still sees a hold and restores the same saved
   # state.
-  discard tcSetAttr(gTerms[idx].rawFd, TCSAFLUSH, addr gTerms[idx].saved)
+  discard tcSetAttr(fd, TCSAFLUSH, addr gTerms[idx].saved)
   storeHold(addr gTerms[idx].rawHolds, 0)
   maybeFreeSlot(idx)
   syncRawGlobals()
@@ -879,21 +1034,23 @@ proc enableRawMode*(fd: cint = STDIN_FILENO): RawMode =
         "too many terminals (limit " & $TerminalHoldCapacity & ")")
     gTerms[idx].saved = saved
     gTerms[idx].rawFd = fd
+  ensureKeepFd(idx, fd)
   var raw = saved
   cCfmakeraw(addr raw)
-  if tcSetAttr(fd, TCSAFLUSH, addr raw) != 0:
-    if not nested and loadHold(addr gTerms[idx].rawHolds) == 0:
-      maybeFreeSlot(idx)
-    raiseOSError("tcsetattr (raw)")
-  # Store the raw attributes before publishing the hold, so a stop and
-  # continue on another thread never applies unfilled termios.
+  # Store the raw attributes and publish the hold before `tcsetattr`, so a
+  # signal that lands in between still restores the saved cooked state.
   gTerms[idx].raw = raw
-  gTerms[idx].rawFd = fd
   let next = loadHold(addr gTerms[idx].rawHolds) + 1
   storeHold(addr gTerms[idx].rawHolds, next)
   gActiveTty = fd
   syncRawGlobals()
   installRestoreHooks()
+  if tcSetAttr(fd, TCSAFLUSH, addr raw) != 0:
+    storeHold(addr gTerms[idx].rawHolds, next - 1)
+    if not nested and loadHold(addr gTerms[idx].rawHolds) == 0:
+      maybeFreeSlot(idx)
+    syncRawGlobals()
+    raiseOSError("tcsetattr (raw)")
   result = RawMode(fd: fd, saved: saved, active: true)
 
 proc disableRawMode*(rm: var RawMode) =
@@ -950,7 +1107,7 @@ proc dropAltHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].altHolds, holds - 1)
     return
-  writeBytesSafe(gTerms[idx].altFd, unsafeAddr altLeaveBytes[0],
+  writeBytesSafe(fd, unsafeAddr altLeaveBytes[0],
                  csize_t(altLeaveBytes.len))
   storeHold(addr gTerms[idx].altHolds, 0)
   maybeFreeSlot(idx)
@@ -966,7 +1123,7 @@ proc releaseAltHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].altHolds, holds - 1)
     return
-  writeStringRaw(gTerms[idx].altFd, altScreenLeaveSeq)
+  writeStringRaw(fd, altScreenLeaveSeq)
   storeHold(addr gTerms[idx].altHolds, 0)
   maybeFreeSlot(idx)
   gAltScreenActive = anyAltHeld()
@@ -991,15 +1148,18 @@ proc enterAltScreen*(fd: cint = STDOUT_FILENO): AltScreen =
   if idx < 0:
     raise newException(TermctlError,
       "too many terminals (limit " & $TerminalHoldCapacity & ")")
-  try:
-    writeStringRaw(fd, altScreenEnterSeq)
-  except CatchableError:
-    maybeFreeSlot(idx)
-    raise
-  gTerms[idx].altFd = fd
+  if loadHold(addr gTerms[idx].altHolds) == 0:
+    gTerms[idx].altFd = fd
   storeHold(addr gTerms[idx].altHolds, loadHold(addr gTerms[idx].altHolds) + 1)
   gAltScreenActive = true
   installRestoreHooks()
+  try:
+    writeStringRaw(fd, altScreenEnterSeq)
+  except CatchableError:
+    storeHold(addr gTerms[idx].altHolds, loadHold(addr gTerms[idx].altHolds) - 1)
+    maybeFreeSlot(idx)
+    gAltScreenActive = anyAltHeld()
+    raise
   result = AltScreen(fd: fd, active: true)
 
 proc leaveAltScreen*(a: var AltScreen) =
@@ -1066,10 +1226,10 @@ proc dropKeyReportingHold(fd: cint; mode: KeyReportingMode) =
   if found < 0:
     return
   if mode == krmKitty:
-    writeBytesSafe(gTerms[idx].keys[found].fd, unsafeAddr kittyPopBytes[0],
+    writeBytesSafe(fd, unsafeAddr kittyPopBytes[0],
                    csize_t(kittyPopBytes.len))
   else:
-    writeBytesSafe(gTerms[idx].keys[found].fd, unsafeAddr modifyOffBytes[0],
+    writeBytesSafe(fd, unsafeAddr modifyOffBytes[0],
                    csize_t(modifyOffBytes.len))
   finishKeyReportingHold(idx, found)
 
@@ -1086,7 +1246,7 @@ proc releaseKeyReportingHold(fd: cint; mode: KeyReportingMode) =
       break
   if found < 0:
     return
-  writeStringRaw(gTerms[idx].keys[found].fd, keyReportingLeaveSeq(mode))
+  writeStringRaw(fd, keyReportingLeaveSeq(mode))
   finishKeyReportingHold(idx, found)
 
 template keyReportingDestroyBody(k: untyped) =
@@ -1116,18 +1276,20 @@ proc enableKeyReporting*(mode: KeyReportingMode;
   if slot < 0:
     maybeFreeSlot(idx)
     raise newException(TermctlError, "too many key-reporting handles")
-  try:
-    case mode
-    of krmKitty: writeStringRaw(fd, KittyPushDisambiguateSeq)
-    of krmModifyOtherKeys: writeStringRaw(fd, ModifyOtherKeysOnSeq)
-  except CatchableError:
-    maybeFreeSlot(idx)
-    raise
   gTerms[idx].keys[slot].fd = fd
   gTerms[idx].keys[slot].mode = (if mode == krmKitty: 1 else: 2)
   storeHold(addr gTerms[idx].keys[slot].live, 1)
   refreshKeyReportingActive()
   installRestoreHooks()
+  try:
+    case mode
+    of krmKitty: writeStringRaw(fd, KittyPushDisambiguateSeq)
+    of krmModifyOtherKeys: writeStringRaw(fd, ModifyOtherKeysOnSeq)
+  except CatchableError:
+    storeHold(addr gTerms[idx].keys[slot].live, 0)
+    maybeFreeSlot(idx)
+    refreshKeyReportingActive()
+    raise
   result = KeyReporting(fd: fd, mode: mode, active: true)
 
 proc disableKeyReporting*(k: var KeyReporting) =
@@ -1177,7 +1339,7 @@ proc dropMouseHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].mouseHolds, holds - 1)
     return
-  writeBytesSafe(gTerms[idx].mouseFd, unsafeAddr mouseLeaveBytes[0],
+  writeBytesSafe(fd, unsafeAddr mouseLeaveBytes[0],
                  csize_t(mouseLeaveBytes.len))
   storeHold(addr gTerms[idx].mouseHolds, 0)
   maybeFreeSlot(idx)
@@ -1191,7 +1353,7 @@ proc releaseMouseHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].mouseHolds, holds - 1)
     return
-  writeStringRaw(gTerms[idx].mouseFd, mouseLeaveSeq)
+  writeStringRaw(fd, mouseLeaveSeq)
   storeHold(addr gTerms[idx].mouseHolds, 0)
   maybeFreeSlot(idx)
   gMouseActive = anyMouseHeld()
@@ -1204,7 +1366,7 @@ proc dropPasteHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].pasteHolds, holds - 1)
     return
-  writeBytesSafe(gTerms[idx].pasteFd, unsafeAddr pasteLeaveBytes[0],
+  writeBytesSafe(fd, unsafeAddr pasteLeaveBytes[0],
                  csize_t(pasteLeaveBytes.len))
   storeHold(addr gTerms[idx].pasteHolds, 0)
   maybeFreeSlot(idx)
@@ -1218,7 +1380,7 @@ proc releasePasteHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].pasteHolds, holds - 1)
     return
-  writeStringRaw(gTerms[idx].pasteFd, pasteLeaveSeq)
+  writeStringRaw(fd, pasteLeaveSeq)
   storeHold(addr gTerms[idx].pasteHolds, 0)
   maybeFreeSlot(idx)
   gPasteActive = anyPasteHeld()
@@ -1231,7 +1393,7 @@ proc dropFocusHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].focusHolds, holds - 1)
     return
-  writeBytesSafe(gTerms[idx].focusFd, unsafeAddr focusLeaveBytes[0],
+  writeBytesSafe(fd, unsafeAddr focusLeaveBytes[0],
                  csize_t(focusLeaveBytes.len))
   storeHold(addr gTerms[idx].focusHolds, 0)
   maybeFreeSlot(idx)
@@ -1245,7 +1407,7 @@ proc releaseFocusHold(fd: cint) =
   if holds > 1:
     storeHold(addr gTerms[idx].focusHolds, holds - 1)
     return
-  writeStringRaw(gTerms[idx].focusFd, focusLeaveSeq)
+  writeStringRaw(fd, focusLeaveSeq)
   storeHold(addr gTerms[idx].focusHolds, 0)
   maybeFreeSlot(idx)
   gFocusActive = anyFocusHeld()
@@ -1279,15 +1441,18 @@ proc enableMouseCapture*(fd: cint = STDOUT_FILENO): MouseCapture =
   if idx < 0:
     raise newException(TermctlError,
       "too many terminals (limit " & $TerminalHoldCapacity & ")")
-  try:
-    writeStringRaw(fd, mouseEnterSeq)
-  except CatchableError:
-    maybeFreeSlot(idx)
-    raise
-  gTerms[idx].mouseFd = fd
+  if loadHold(addr gTerms[idx].mouseHolds) == 0:
+    gTerms[idx].mouseFd = fd
   storeHold(addr gTerms[idx].mouseHolds, loadHold(addr gTerms[idx].mouseHolds) + 1)
   gMouseActive = true
   installRestoreHooks()
+  try:
+    writeStringRaw(fd, mouseEnterSeq)
+  except CatchableError:
+    storeHold(addr gTerms[idx].mouseHolds, loadHold(addr gTerms[idx].mouseHolds) - 1)
+    maybeFreeSlot(idx)
+    gMouseActive = anyMouseHeld()
+    raise
   result = MouseCapture(fd: fd, active: true)
 
 proc disableMouseCapture*(m: var MouseCapture) =
@@ -1300,15 +1465,18 @@ proc enableBracketedPaste*(fd: cint = STDOUT_FILENO): BracketedPaste =
   if idx < 0:
     raise newException(TermctlError,
       "too many terminals (limit " & $TerminalHoldCapacity & ")")
-  try:
-    writeStringRaw(fd, pasteEnterSeq)
-  except CatchableError:
-    maybeFreeSlot(idx)
-    raise
-  gTerms[idx].pasteFd = fd
+  if loadHold(addr gTerms[idx].pasteHolds) == 0:
+    gTerms[idx].pasteFd = fd
   storeHold(addr gTerms[idx].pasteHolds, loadHold(addr gTerms[idx].pasteHolds) + 1)
   gPasteActive = true
   installRestoreHooks()
+  try:
+    writeStringRaw(fd, pasteEnterSeq)
+  except CatchableError:
+    storeHold(addr gTerms[idx].pasteHolds, loadHold(addr gTerms[idx].pasteHolds) - 1)
+    maybeFreeSlot(idx)
+    gPasteActive = anyPasteHeld()
+    raise
   result = BracketedPaste(fd: fd, active: true)
 
 proc disableBracketedPaste*(b: var BracketedPaste) =
@@ -1321,15 +1489,18 @@ proc enableFocusReporting*(fd: cint = STDOUT_FILENO): FocusReporting =
   if idx < 0:
     raise newException(TermctlError,
       "too many terminals (limit " & $TerminalHoldCapacity & ")")
-  try:
-    writeStringRaw(fd, focusEnterSeq)
-  except CatchableError:
-    maybeFreeSlot(idx)
-    raise
-  gTerms[idx].focusFd = fd
+  if loadHold(addr gTerms[idx].focusHolds) == 0:
+    gTerms[idx].focusFd = fd
   storeHold(addr gTerms[idx].focusHolds, loadHold(addr gTerms[idx].focusHolds) + 1)
   gFocusActive = true
   installRestoreHooks()
+  try:
+    writeStringRaw(fd, focusEnterSeq)
+  except CatchableError:
+    storeHold(addr gTerms[idx].focusHolds, loadHold(addr gTerms[idx].focusHolds) - 1)
+    maybeFreeSlot(idx)
+    gFocusActive = anyFocusHeld()
+    raise
   result = FocusReporting(fd: fd, active: true)
 
 proc disableFocusReporting*(f: var FocusReporting) =
@@ -1469,26 +1640,28 @@ proc takeAgain(m: HeldModes) =
     for i in 0 ..< RawTtyCap:
       gTerms[i] = m.slots[i]
       if loadHold(addr gTerms[i].rawHolds) > 0:
-        discard tcSetAttr(gTerms[i].rawFd, TCSAFLUSH, addr gTerms[i].raw)
+        discard tcSetAttr(restoreFd(i, gTerms[i].rawFd), TCSAFLUSH,
+                          addr gTerms[i].raw)
       if loadHold(addr gTerms[i].altHolds) > 0:
-        writeBytesSafe(gTerms[i].altFd, unsafeAddr altEnterBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].altFd), unsafeAddr altEnterBytes[0],
                        csize_t(altEnterBytes.len))
       if loadHold(addr gTerms[i].mouseHolds) > 0:
-        writeBytesSafe(gTerms[i].mouseFd, unsafeAddr mouseEnterBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].mouseFd), unsafeAddr mouseEnterBytes[0],
                        csize_t(mouseEnterBytes.len))
       if loadHold(addr gTerms[i].pasteHolds) > 0:
-        writeBytesSafe(gTerms[i].pasteFd, unsafeAddr pasteEnterBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].pasteFd), unsafeAddr pasteEnterBytes[0],
                        csize_t(pasteEnterBytes.len))
       if loadHold(addr gTerms[i].focusHolds) > 0:
-        writeBytesSafe(gTerms[i].focusFd, unsafeAddr focusEnterBytes[0],
+        writeBytesSafe(restoreFd(i, gTerms[i].focusFd), unsafeAddr focusEnterBytes[0],
                        csize_t(focusEnterBytes.len))
       for k in 0 ..< KeyHoldCap:
         if loadHold(addr gTerms[i].keys[k].live) > 0:
+          let keyFd = restoreFd(i, gTerms[i].keys[k].fd)
           if gTerms[i].keys[k].mode == 1:
-            writeBytesSafe(gTerms[i].keys[k].fd, unsafeAddr kittyPushBytes[0],
+            writeBytesSafe(keyFd, unsafeAddr kittyPushBytes[0],
                            csize_t(kittyPushBytes.len))
           elif gTerms[i].keys[k].mode == 2:
-            writeBytesSafe(gTerms[i].keys[k].fd, unsafeAddr modifyOnBytes[0],
+            writeBytesSafe(keyFd, unsafeAddr modifyOnBytes[0],
                            csize_t(modifyOnBytes.len))
     gActiveTty = m.activeTty
     gAltScreenActive = m.alt
@@ -1515,6 +1688,15 @@ proc onSuspend(sig: cint) {.noconv.} =
   ## again (`takeAgain`).
   let savedErrno = errno
   let modes = giveBack()
+  if isHandler(gPreviousTstp):
+    if (gPreviousTstp.sa_flags and SA_SIGINFO) != 0:
+      let action = gPreviousTstp.sa_sigaction
+      action(sig, nil, nil)
+    else:
+      gPreviousTstp.sa_handler(sig)
+    takeAgain(modes)
+    errno = savedErrno
+    return
   var dfl = Sigaction()
   dfl.sa_handler = SIG_DFL
   discard sigemptyset(dfl.sa_mask)
