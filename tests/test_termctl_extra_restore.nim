@@ -123,10 +123,28 @@ proc spawnChild(mode: string): tuple[pid: Pid; master: cint; seen: string] =
     quit(0)
   discard close(slave)
   var seen = ""
-  while not seen.contains("READY"):
+  # Until the child is ready, however long its start takes (a recorder, a
+  # loaded host): a signal sent before its handlers are installed tests
+  # nothing. A child that ends or never gets there fails the case by name.
+  let deadline = epochTime() + 30.0
+  while true:
     let got = readAll(master, 200)
-    if got.len == 0: break
     seen.add got
+    if seen.contains("READY"): break
+    var status: cint
+    if got.len == 0 and waitpid(pid, status, WNOHANG) == pid:
+      discard close(master)
+      raise newException(AssertionDefect,
+        "child ended (wait status " & $status & ") before READY; it wrote: " &
+        seen.escape)
+    if epochTime() > deadline:
+      discard posix.kill(pid, SIGKILL)
+      discard close(master)
+      discard waitpid(pid, status, 0)
+      raise newException(AssertionDefect,
+        "child was not READY within 30 s; it wrote: " & seen.escape)
+    # A child that is ending leaves a pty that reads as empty at once.
+    if got.len == 0: sleep(10)
   (pid, master, seen)
 
 proc runChild(mode: string; kill: bool; sig = SIGTERM): string =
