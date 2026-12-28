@@ -120,8 +120,19 @@ proc raiseOSError(ctx: string) {.noreturn.} =
 # variable and run the restore logic from a single C-callable function.
 #
 # `gActiveTty` holds the FD we last enabled raw mode on (typically
-# STDIN_FILENO). `gSavedTermios` holds the original attributes.
-# `gNeedsRestore` is the gate that disables double-restore.
+# STDIN_FILENO). `gSavedTermios` holds the original attributes of that
+# FD — the state before the FIRST handle on it. `gNeedsRestore` is true
+# while any raw-mode handle is still held.
+#
+# Raw mode is counted per descriptor in a fixed table: a nested
+# `enableRawMode` must not overwrite the first save, and cooked mode
+# returns only when the last handle on that FD is released. The table is
+# a fixed array so the signal restore can walk it without allocating.
+#
+# Alternate screen, mouse, paste, focus and key reporting are counted
+# the same way. `restoreTerminalSafe` undoes every count that is still
+# non-zero; it is not gated on raw mode, so releasing raw mode while
+# another mode is still held cannot skip the rest of the restore.
 #
 # Process-wide, NOT `{.threadvar.}`, and so is every other variable a signal
 # handler reads (the Ctrl-C callback, the SIGWINCH pipe). A signal sent to the
@@ -133,12 +144,33 @@ proc raiseOSError(ctx: string) {.noreturn.} =
 # and the Kitty keyboard protocol
 # (tests/test_termctl_restore_from_any_thread.nim).
 
+const
+  RawTtyCap = 8
+    ## Distinct descriptors that can hold raw mode at once. Fixed so the
+    ## restore path never allocates.
+
+type
+  RawTtySlot = object
+    fd: cint
+    holds: cint
+      ## Outstanding `RawMode` handles on `fd`. Zero means the slot is free.
+    saved: Termios
+      ## Attributes before the first handle on this FD.
+    raw: Termios
+      ## Attributes `enableRawMode` applied, put back after a continue.
+
 var
   gActiveTty: cint = -1
     ## -1 until `enableRawMode`; the restore and the SIGCONT path test
     ## `>= 0`, and descriptor 0 is a real descriptor (standard input).
   gSavedTermios: Termios
   gNeedsRestore: bool
+  gRawSlots: array[RawTtyCap, RawTtySlot]
+  gAltScreenHolds: cint
+  gMouseHolds: cint
+  gPasteHolds: cint
+  gFocusHolds: cint
+  gKeyReportingHolds: cint
   gAltScreenActive: bool
   gMouseActive: bool
   gPasteActive: bool
@@ -150,15 +182,15 @@ var
     ## nothing.
   gAtexitInstalled: bool
   gSigHandlersInstalled: bool
+  gRawTermios: Termios
+    ## The raw attributes `enableRawMode` set — put back after a stop
+    ## (SIGTSTP) is continued.
 
 const
   ExtraRestoreCapacity* = 512
     ## Bytes an application may add to the restore (`setExtraRestore`).
 
 var
-  gRawTermios: Termios
-    ## The raw attributes `enableRawMode` set — put back after a stop
-    ## (SIGTSTP) is continued.
   gResumed: bool
     ## A stop was continued since `takeResumed` last answered.
   gExtraResume: array[ExtraRestoreCapacity, char]
@@ -195,13 +227,75 @@ proc writeAllSafe(fd: cint; s: string) =
   let buf = cstring(s)
   discard cWrite(fd, cast[pointer](buf), csize_t(s.len))
 
+proc anyRawHeld(): bool =
+  ## Async-signal-safe: walk the fixed raw-mode table.
+  for i in 0 ..< RawTtyCap:
+    if gRawSlots[i].holds > 0:
+      return true
+  false
+
+proc syncRawGlobals() =
+  ## Keep the historical single-FD view (`gActiveTty`, `gSavedTermios`,
+  ## `gNeedsRestore`, `gRawTermios`) aligned with the slot table. Prefers
+  ## the last FD that still has a hold, else -1.
+  gNeedsRestore = false
+  var chosen = -1
+  for i in 0 ..< RawTtyCap:
+    if gRawSlots[i].holds > 0:
+      gNeedsRestore = true
+      if gRawSlots[i].fd == gActiveTty:
+        chosen = i
+        break
+      if chosen < 0:
+        chosen = i
+  if chosen >= 0:
+    gActiveTty = gRawSlots[chosen].fd
+    gSavedTermios = gRawSlots[chosen].saved
+    gRawTermios = gRawSlots[chosen].raw
+  else:
+    gActiveTty = -1
+
+proc restoreNeeded(): bool =
+  ## True while this library still holds any mode the restore must undo.
+  ## Raw mode is one of those modes, not the gate for the others.
+  anyRawHeld() or gAltScreenHolds > 0 or gMouseHolds > 0 or
+    gPasteHolds > 0 or gFocusHolds > 0 or gKeyReportingHolds > 0
+
 proc restoreTerminalSafe() {.cdecl.} =
   ## Async-signal-safe terminal restore. Called from atexit and from
-  ## signal handlers. Idempotent - the gate flips once per acquire/release
-  ## cycle.
-  if not gNeedsRestore:
+  ## signal handlers. Idempotent: every hold is cleared before the
+  ## matching undo so a nested restore is a no-op.
+  if not restoreNeeded():
     return
+  # Snapshot, then clear, so a signal that arrives during the writes
+  # sees nothing left to restore rather than restoring twice.
+  let keyMode = gKeyReportingActive
+  let keyHolds = gKeyReportingHolds
+  let altHolds = gAltScreenHolds
+  let mouseHolds = gMouseHolds
+  let pasteHolds = gPasteHolds
+  let focusHolds = gFocusHolds
+  gKeyReportingHolds = 0
+  gKeyReportingActive = 0
+  gAltScreenHolds = 0
+  gAltScreenActive = false
+  gMouseHolds = 0
+  gMouseActive = false
+  gPasteHolds = 0
+  gPasteActive = false
+  gFocusHolds = 0
+  gFocusActive = false
+  var rawFds: array[RawTtyCap, cint]
+  var rawSaved: array[RawTtyCap, Termios]
+  var rawCount = 0
+  for i in 0 ..< RawTtyCap:
+    if gRawSlots[i].holds > 0:
+      rawFds[rawCount] = gRawSlots[i].fd
+      rawSaved[rawCount] = gRawSlots[i].saved
+      inc rawCount
+      gRawSlots[i].holds = 0
   gNeedsRestore = false
+  gActiveTty = -1
   # Order matters: undo extended key reporting FIRST — the Kitty protocol
   # keeps one flag stack per screen, so its pop must reach the alternate
   # screen it was pushed on, before that screen is left. A terminal left in
@@ -209,30 +303,26 @@ proc restoreTerminalSafe() {.cdecl.} =
   # Then leave alt-screen and mouse mode so the visible output (cursor
   # visibility, normal scroll buffer) is what users see post-restore. Then
   # drop termios back to cooked.
-  if gKeyReportingActive == 1:
-    writeAllSafe(STDOUT_FILENO, kittyPopSeqLocal)
-  elif gKeyReportingActive == 2:
-    writeAllSafe(STDOUT_FILENO, modifyOtherKeysOffSeqLocal)
-  gKeyReportingActive = 0
+  if keyHolds > 0:
+    if keyMode == 1:
+      writeAllSafe(STDOUT_FILENO, kittyPopSeqLocal)
+    elif keyMode == 2:
+      writeAllSafe(STDOUT_FILENO, modifyOtherKeysOffSeqLocal)
   # The application's own modes, on the screen they were set on.
   if gExtraRestoreLen > 0:
     discard cWrite(STDOUT_FILENO, cast[pointer](addr gExtraRestore[0]),
                    csize_t(gExtraRestoreLen))
-  if gAltScreenActive:
+  if altHolds > 0:
     writeAllSafe(STDOUT_FILENO, altScreenLeaveSeq)
-    gAltScreenActive = false
-  if gMouseActive:
+  if mouseHolds > 0:
     writeAllSafe(STDOUT_FILENO, mouseLeaveSeq)
-    gMouseActive = false
-  if gPasteActive:
+  if pasteHolds > 0:
     writeAllSafe(STDOUT_FILENO, pasteLeaveSeq)
-    gPasteActive = false
-  if gFocusActive:
+  if focusHolds > 0:
     writeAllSafe(STDOUT_FILENO, focusLeaveSeq)
-    gFocusActive = false
   writeAllSafe(STDOUT_FILENO, showCursorSeqLocal)
-  if gActiveTty >= 0:
-    discard tcSetAttr(gActiveTty, TCSAFLUSH, addr gSavedTermios)
+  for i in 0 ..< rawCount:
+    discard tcSetAttr(rawFds[i], TCSAFLUSH, addr rawSaved[i])
 
 proc setExtraRestore*(sequence: string): bool =
   ## Register the bytes that undo the application's own terminal modes (see
@@ -582,16 +672,40 @@ type
 proc `=copy`*(dest: var RawMode; src: RawMode) {.error.}
   ## Raw-mode acquisition is a unique-ownership token. Move via `sink`.
 
+proc rawSlotIndex(fd: cint): int =
+  for i in 0 ..< RawTtyCap:
+    if gRawSlots[i].holds > 0 and gRawSlots[i].fd == fd:
+      return i
+  -1
+
+proc rawFreeSlot(): int =
+  for i in 0 ..< RawTtyCap:
+    if gRawSlots[i].holds <= 0:
+      return i
+  -1
+
+proc releaseRawHold(fd: cint) =
+  ## Drop one raw-mode hold on `fd`. Cooked attributes return only when
+  ## the last handle on that FD is released, and they are the attributes
+  ## saved by the FIRST handle.
+  let idx = rawSlotIndex(fd)
+  if idx < 0:
+    return
+  if gRawSlots[idx].holds > 1:
+    dec gRawSlots[idx].holds
+    syncRawGlobals()
+    return
+  # Last hold: restore first, then publish the slot as free, so a signal
+  # that lands in between still sees a hold and restores the same saved
+  # state.
+  discard tcSetAttr(fd, TCSAFLUSH, addr gRawSlots[idx].saved)
+  gRawSlots[idx].holds = 0
+  syncRawGlobals()
+
 proc disableRawModeImpl(rm: var RawMode) =
   if not rm.active: return
   rm.active = false
-  # Local termios restore - the global `restoreTerminalSafe` would also
-  # do this, but we want to clear the global gate too so other handles
-  # don't double-restore.
-  discard tcSetAttr(rm.fd, TCSAFLUSH, addr rm.saved)
-  if gNeedsRestore and gActiveTty == rm.fd:
-    gNeedsRestore = false
-    gActiveTty = -1
+  releaseRawHold(rm.fd)
 
 template rawModeDestroyBody(rm: untyped) =
   ## Shared body for the two destructor signatures (gcDestructors vs refc).
@@ -599,10 +713,7 @@ template rawModeDestroyBody(rm: untyped) =
   ## the embedded `Termios` (a plain object) is trivial, so we can take
   ## over the body.
   if rm.active:
-    discard tcSetAttr(rm.fd, TCSAFLUSH, addr rm.saved)
-    if gNeedsRestore and gActiveTty == rm.fd:
-      gNeedsRestore = false
-      gActiveTty = -1
+    releaseRawHold(rm.fd)
 
 when defined(gcDestructors):
   proc `=destroy`*(rm: RawMode) =
@@ -622,14 +733,29 @@ proc enableRawMode*(fd: cint = STDIN_FILENO): RawMode =
   var saved: Termios
   if tcGetAttr(fd, addr saved) != 0:
     raiseOSError("tcgetattr")
+  var idx = rawSlotIndex(fd)
+  if idx >= 0:
+    # Nested handle: keep the first save. Publish the extra hold before
+    # touching termios so a signal in the middle still restores the
+    # original attributes.
+    saved = gRawSlots[idx].saved
+    inc gRawSlots[idx].holds
+  else:
+    idx = rawFreeSlot()
+    if idx < 0:
+      raise newException(TermctlError, "too many raw-mode descriptors")
+    gRawSlots[idx].fd = fd
+    gRawSlots[idx].saved = saved
+    gRawSlots[idx].holds = 1
   var raw = saved
   cCfmakeraw(addr raw)
   if tcSetAttr(fd, TCSAFLUSH, addr raw) != 0:
+    dec gRawSlots[idx].holds
+    syncRawGlobals()
     raiseOSError("tcsetattr (raw)")
+  gRawSlots[idx].raw = raw
   gActiveTty = fd
-  gSavedTermios = saved
-  gRawTermios = raw
-  gNeedsRestore = true
+  syncRawGlobals()
   installSignalHandlers()
   installAtexit()
   result = RawMode(fd: fd, saved: saved, active: true)
@@ -672,12 +798,20 @@ proc writeStringRaw*(fd: cint; s: string) =
       raiseOSError("write")
     written += int(n)
 
+proc releaseAltHold(fd: cint) =
+  if gAltScreenHolds <= 0:
+    return
+  if gAltScreenHolds > 1:
+    dec gAltScreenHolds
+    return
+  discard cWrite(fd, cast[pointer](cstring("\x1b[?1049l")),
+                 csize_t("\x1b[?1049l".len))
+  gAltScreenHolds = 0
+  gAltScreenActive = false
+
 template altScreenDestroyBody(a: untyped) =
   if a.active:
-    discard cWrite(a.fd, cast[pointer](cstring("\x1b[?1049l")),
-                   csize_t("\x1b[?1049l".len))
-    if gAltScreenActive:
-      gAltScreenActive = false
+    releaseAltHold(a.fd)
 
 when defined(gcDestructors):
   proc `=destroy`*(a: AltScreen) =
@@ -689,15 +823,17 @@ else:
 proc enterAltScreen*(fd: cint = STDOUT_FILENO): AltScreen =
   ## DEC mode 1049: switch to alt-screen, save cursor, clear. The
   ## destructor sends `?1049l` which restores the original screen.
-  writeStringRaw(fd, "\x1b[?1049h")
+  # Publish the hold before the enter sequence so a signal in the middle
+  # still leaves the alternate screen.
+  inc gAltScreenHolds
   gAltScreenActive = true
+  writeStringRaw(fd, "\x1b[?1049h")
   result = AltScreen(fd: fd, active: true)
 
 proc leaveAltScreen*(a: var AltScreen) =
   if not a.active: return
-  writeStringRaw(a.fd, "\x1b[?1049l")
   a.active = false
-  gAltScreenActive = false
+  releaseAltHold(a.fd)
 
 # ---------------------------------------------------------------------------
 # Extended key reporting (the Kitty keyboard protocol, xterm modifyOtherKeys)
@@ -732,11 +868,20 @@ func keyReportingLeaveSeq*(mode: KeyReportingMode): string =
 
 proc `=copy`*(dest: var KeyReporting; src: KeyReporting) {.error.}
 
+proc releaseKeyReportingHold(fd: cint; mode: KeyReportingMode) =
+  if gKeyReportingHolds <= 0:
+    return
+  if gKeyReportingHolds > 1:
+    dec gKeyReportingHolds
+    return
+  let leave = keyReportingLeaveSeq(mode)
+  discard cWrite(fd, cast[pointer](cstring(leave)), csize_t(leave.len))
+  gKeyReportingHolds = 0
+  gKeyReportingActive = 0
+
 template keyReportingDestroyBody(k: untyped) =
   if k.active:
-    let leave = keyReportingLeaveSeq(k.mode)
-    discard cWrite(k.fd, cast[pointer](cstring(leave)), csize_t(leave.len))
-    gKeyReportingActive = 0
+    releaseKeyReportingHold(k.fd, k.mode)
 
 when defined(gcDestructors):
   proc `=destroy`*(k: KeyReporting) = keyReportingDestroyBody(k)
@@ -749,7 +894,9 @@ proc enableKeyReporting*(mode: KeyReportingMode;
   ## the Kitty flag stack is per screen. The undo sequence is registered with
   ## the async-signal-safe restore before this returns, so a SIGTERM, a SIGHUP
   ## or a crash from here on leaves the terminal in its legacy encoding.
-  gKeyReportingActive = (if mode == krmKitty: 1 else: 2)
+  if gKeyReportingHolds == 0:
+    gKeyReportingActive = (if mode == krmKitty: 1 else: 2)
+  inc gKeyReportingHolds
   case mode
   of krmKitty: writeStringRaw(fd, KittyPushDisambiguateSeq)
   of krmModifyOtherKeys: writeStringRaw(fd, ModifyOtherKeysOnSeq)
@@ -757,9 +904,8 @@ proc enableKeyReporting*(mode: KeyReportingMode;
 
 proc disableKeyReporting*(k: var KeyReporting) =
   if not k.active: return
-  writeStringRaw(k.fd, keyReportingLeaveSeq(k.mode))
   k.active = false
-  gKeyReportingActive = 0
+  releaseKeyReportingHold(k.fd, k.mode)
 
 # ---------------------------------------------------------------------------
 # Mouse capture / bracketed paste / focus reporting
@@ -780,23 +926,47 @@ proc `=copy`*(dest: var MouseCapture; src: MouseCapture) {.error.}
 proc `=copy`*(dest: var BracketedPaste; src: BracketedPaste) {.error.}
 proc `=copy`*(dest: var FocusReporting; src: FocusReporting) {.error.}
 
+proc releaseMouseHold(fd: cint) =
+  if gMouseHolds <= 0: return
+  if gMouseHolds > 1:
+    dec gMouseHolds
+    return
+  discard cWrite(fd, cast[pointer](cstring("\x1b[?1006l\x1b[?1000l")),
+                 csize_t("\x1b[?1006l\x1b[?1000l".len))
+  gMouseHolds = 0
+  gMouseActive = false
+
+proc releasePasteHold(fd: cint) =
+  if gPasteHolds <= 0: return
+  if gPasteHolds > 1:
+    dec gPasteHolds
+    return
+  discard cWrite(fd, cast[pointer](cstring("\x1b[?2004l")),
+                 csize_t("\x1b[?2004l".len))
+  gPasteHolds = 0
+  gPasteActive = false
+
+proc releaseFocusHold(fd: cint) =
+  if gFocusHolds <= 0: return
+  if gFocusHolds > 1:
+    dec gFocusHolds
+    return
+  discard cWrite(fd, cast[pointer](cstring("\x1b[?1004l")),
+                 csize_t("\x1b[?1004l".len))
+  gFocusHolds = 0
+  gFocusActive = false
+
 template mouseDestroyBody(m: untyped) =
   if m.active:
-    discard cWrite(m.fd, cast[pointer](cstring("\x1b[?1006l\x1b[?1000l")),
-                   csize_t("\x1b[?1006l\x1b[?1000l".len))
-    if gMouseActive: gMouseActive = false
+    releaseMouseHold(m.fd)
 
 template pasteDestroyBody(b: untyped) =
   if b.active:
-    discard cWrite(b.fd, cast[pointer](cstring("\x1b[?2004l")),
-                   csize_t("\x1b[?2004l".len))
-    if gPasteActive: gPasteActive = false
+    releasePasteHold(b.fd)
 
 template focusDestroyBody(f: untyped) =
   if f.active:
-    discard cWrite(f.fd, cast[pointer](cstring("\x1b[?1004l")),
-                   csize_t("\x1b[?1004l".len))
-    if gFocusActive: gFocusActive = false
+    releaseFocusHold(f.fd)
 
 when defined(gcDestructors):
   proc `=destroy`*(m: MouseCapture) = mouseDestroyBody(m)
@@ -810,37 +980,37 @@ else:
 proc enableMouseCapture*(fd: cint = STDOUT_FILENO): MouseCapture =
   ## Enable mouse reporting in SGR-1006 mode (the modern format - no
   ## coordinate truncation past column 95).
-  writeStringRaw(fd, "\x1b[?1000h\x1b[?1006h")
+  inc gMouseHolds
   gMouseActive = true
+  writeStringRaw(fd, "\x1b[?1000h\x1b[?1006h")
   result = MouseCapture(fd: fd, active: true)
 
 proc disableMouseCapture*(m: var MouseCapture) =
   if not m.active: return
-  writeStringRaw(m.fd, "\x1b[?1006l\x1b[?1000l")
   m.active = false
-  gMouseActive = false
+  releaseMouseHold(m.fd)
 
 proc enableBracketedPaste*(fd: cint = STDOUT_FILENO): BracketedPaste =
-  writeStringRaw(fd, "\x1b[?2004h")
+  inc gPasteHolds
   gPasteActive = true
+  writeStringRaw(fd, "\x1b[?2004h")
   result = BracketedPaste(fd: fd, active: true)
 
 proc disableBracketedPaste*(b: var BracketedPaste) =
   if not b.active: return
-  writeStringRaw(b.fd, "\x1b[?2004l")
   b.active = false
-  gPasteActive = false
+  releasePasteHold(b.fd)
 
 proc enableFocusReporting*(fd: cint = STDOUT_FILENO): FocusReporting =
-  writeStringRaw(fd, "\x1b[?1004h")
+  inc gFocusHolds
   gFocusActive = true
+  writeStringRaw(fd, "\x1b[?1004h")
   result = FocusReporting(fd: fd, active: true)
 
 proc disableFocusReporting*(f: var FocusReporting) =
   if not f.active: return
-  writeStringRaw(f.fd, "\x1b[?1004l")
   f.active = false
-  gFocusActive = false
+  releaseFocusHold(f.fd)
 
 # ---------------------------------------------------------------------------
 # Terminal queries
@@ -944,14 +1114,24 @@ type HeldModes = object
   ## What this process held of the terminal when it gave it back.
   held, alt, mouse, paste, focus: bool
   keys: int
+  altHolds, mouseHolds, pasteHolds, focusHolds, keyHolds: cint
+  rawHolds: array[RawTtyCap, cint]
+  rawFds: array[RawTtyCap, cint]
+  activeTty: cint
 
 proc giveBack(): HeldModes =
   ## Records what is held and writes the restore every exit path writes, so
   ## the terminal has its screen, its cursor and cooked input. Async-signal-
   ## safe (`write(2)`, `tcsetattr`).
-  result = HeldModes(held: gNeedsRestore, alt: gAltScreenActive,
-    mouse: gMouseActive, paste: gPasteActive, focus: gFocusActive,
-    keys: gKeyReportingActive)
+  result = HeldModes(held: anyRawHeld(), alt: gAltScreenHolds > 0,
+    mouse: gMouseHolds > 0, paste: gPasteHolds > 0, focus: gFocusHolds > 0,
+    keys: gKeyReportingActive, altHolds: gAltScreenHolds,
+    mouseHolds: gMouseHolds, pasteHolds: gPasteHolds,
+    focusHolds: gFocusHolds, keyHolds: gKeyReportingHolds,
+    activeTty: gActiveTty)
+  for i in 0 ..< RawTtyCap:
+    result.rawHolds[i] = gRawSlots[i].holds
+    result.rawFds[i] = gRawSlots[i].fd
   restoreTerminalSafe()
 
 proc takeAgain(m: HeldModes) =
@@ -960,26 +1140,37 @@ proc takeAgain(m: HeldModes) =
   ## (`setExtraResume`), and nudges the SIGWINCH self-pipe so a loop blocked
   ## in `select` wakes and paints a whole frame (`takeResumed`).
   ## Async-signal-safe.
-  if m.held and gActiveTty >= 0:
-    discard tcSetAttr(gActiveTty, TCSAFLUSH, addr gRawTermios)
-    gNeedsRestore = true
+  if m.held or m.alt or m.mouse or m.paste or m.focus or m.keys != 0:
+    if m.held:
+      for i in 0 ..< RawTtyCap:
+        if m.rawHolds[i] > 0:
+          discard tcSetAttr(gRawSlots[i].fd, TCSAFLUSH, addr gRawSlots[i].raw)
+          gRawSlots[i].holds = m.rawHolds[i]
+          gRawSlots[i].fd = m.rawFds[i]
+      gActiveTty = m.activeTty
+      syncRawGlobals()
     if m.alt:
       writeAllSafe(STDOUT_FILENO, "\x1b[?1049h")
+      gAltScreenHolds = m.altHolds
       gAltScreenActive = true
     if m.mouse:
       writeAllSafe(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h")
+      gMouseHolds = m.mouseHolds
       gMouseActive = true
     if m.paste:
       writeAllSafe(STDOUT_FILENO, "\x1b[?2004h")
+      gPasteHolds = m.pasteHolds
       gPasteActive = true
     if m.focus:
       writeAllSafe(STDOUT_FILENO, "\x1b[?1004h")
+      gFocusHolds = m.focusHolds
       gFocusActive = true
     if m.keys == 1:
       writeAllSafe(STDOUT_FILENO, KittyPushDisambiguateSeq)
     elif m.keys == 2:
       writeAllSafe(STDOUT_FILENO, ModifyOtherKeysOnSeq)
     gKeyReportingActive = m.keys
+    gKeyReportingHolds = m.keyHolds
     if gExtraResumeLen > 0:
       discard cWrite(STDOUT_FILENO, cast[pointer](addr gExtraResume[0]),
                      csize_t(gExtraResumeLen))
