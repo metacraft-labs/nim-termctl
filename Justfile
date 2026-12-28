@@ -246,12 +246,15 @@ clean:
 bench:
     @echo "nim-termctl has no benchmarks yet - perf work lands with M9/M10."
 
-# Run the smoke example to make sure the README stays accurate.
+# Compile the README quick-example itself so the documented event loop
+# stays a real program (`pollEvent` takes the reader).
 test-readme:
     @mkdir -p test-logs
+    @awk 'BEGIN { p=0 } /^```nim$/ { p=1; next } /^```$/ { if (p) exit } p { print }' \
+      README.md > test-logs/readme_example.nim
     nim check {{nim-flags}} {{src-paths}} --mm:orc \
-      --nimcache:{{nimcache}}/tests/smoke_check \
-      tests/smoke.nim 2>&1 | tee test-logs/readme.log
+      --nimcache:{{nimcache}}/tests/readme_example_check \
+      test-logs/readme_example.nim 2>&1 | tee test-logs/readme.log
 
 # --- Windows lane ---
 #

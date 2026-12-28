@@ -256,7 +256,7 @@ else:
         if n > 0:
           for i in 0 ..< int(n):
             result.add buf[i]
-          if result.contains("\x1b[6n"):
+          if result.contains("\x1b[6n") and result.contains("\x1b[c"):
             return
         elif n == 0:
           return

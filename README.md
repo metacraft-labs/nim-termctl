@@ -17,7 +17,7 @@ It is the *opposite half* of [`nim-libvterm`](https://github.com/metacraft-labs/
 ## Quick example
 
 ```nim
-import std/[options, times]
+import std/[options, times, unicode]
 import nim_termctl
 
 block:
@@ -31,8 +31,9 @@ block:
   write("Hello, terminal!")
   resetStyle()
 
+  var er = newEventReader()
   while true:
-    let ev = pollEvent(initDuration(milliseconds = 100))
+    let ev = pollEvent(er, initDuration(milliseconds = 100))
     if ev.isSome:
       let e = ev.get()
       case e.kind
