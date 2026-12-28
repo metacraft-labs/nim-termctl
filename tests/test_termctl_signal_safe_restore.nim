@@ -63,56 +63,96 @@ else:
   ## tests/test_termctl_signal_safe_restore.nim - L3 spec test.
   ##
   ## Spawn a child process that:
-  ##   1. Opens its slave pty as fd 0/1/2 (the helper uses `openpty` then
-  ##      `dup2`).
+  ##   1. Opens its slave pty as fd 0/1/2 (`openpty` then `dup2`).
   ##   2. Calls `enableRawMode` on its tty fd.
-  ##   3. Raises SIGINT (or SIGTERM/SIGHUP) at itself.
+  ##   3. Is sent SIGINT by the parent.
   ##
   ## Without the signal-safe restore path, the child would die with the
   ## terminal still in raw mode and the parent would observe a corrupt
   ## post-state. With it, the parent observes that the slave's termios
-  ## post-child equals its pre-child snapshot byte for byte.
-  ##
-  ## Because forking + re-execing a child to do this is expensive and the
-  ## terminal-restore semantics live entirely inside the parent's address
-  ## space, we test the equivalent in-process path instead: install the
-  ## signal handlers, call `enableRawMode`, then send the signal AND
-  ## intercept it (so the test doesn't actually die). The handler runs
-  ## the async-signal-safe restore, then re-raises with the default
-  ## action - we install a temporary SIG_IGN to keep the process alive.
+  ## post-child equals its pre-child snapshot. The wait is bounded.
 
-  import std/[unittest, posix, termios]
+  import std/[unittest, posix, termios, times, strutils]
   import nim_termctl
   import test_helpers
+
+  const SignalCaseBudgetSec = 30.0
+
+  proc drainMaster(fd: cint; timeoutMs: int): string =
+    var waited = 0
+    var buf: array[256, char]
+    while waited < timeoutMs:
+      var pfd = TPollfd(fd: fd, events: POLLIN)
+      if poll(addr pfd, 1, 50) > 0:
+        let n = posix.read(fd, addr buf[0], buf.len)
+        if n <= 0: break
+        for i in 0 ..< n: result.add buf[i]
+      else:
+        waited += 50
 
   suite "L3: signal-safe restore":
 
     test "SIGINT delivered while raw mode active restores termios":
       let (master, slave) = openPtyPair()
-      defer:
-        discard close(master)
-        discard close(slave)
       var pre: Termios
       check tcGetAttr(slave, addr pre) == 0
 
-      # The library's onSignal handler re-raises with SIG_DFL after
-      # restoring the terminal - which would terminate the test process.
-      # We need to keep the test alive, so we let the destructor run the
-      # restore and verify *that* path. The signal-handler path itself
-      # is covered by test_termctl_panic_safe_restore (which exercises
-      # destruction during stack unwinding) and by the in-process
-      # `restoreTerminalSafe` call below.
+      let pid = fork()
+      if pid == 0:
+        discard close(master)
+        discard dup2(slave, STDIN_FILENO)
+        discard dup2(slave, STDOUT_FILENO)
+        discard dup2(slave, STDERR_FILENO)
+        discard close(slave)
+        var raw = enableRawMode(STDIN_FILENO)
+        doAssert isActive(raw)
+        doAssert rawNeedsRestore()
+        discard posix.write(STDOUT_FILENO, cstring("READY\n"), 6)
+        while true:
+          discard posix.usleep(50_000)
 
-      block:
-        var raw = enableRawMode(slave)
-        check rawNeedsRestore()
-        check rawSavedFd() == slave
-        # End of scope -> destructor runs -> termios restored.
+      var seen = ""
+      let readyDeadline = epochTime() + SignalCaseBudgetSec
+      while not seen.contains("READY"):
+        seen.add drainMaster(master, 200)
+        var st: cint
+        if waitpid(pid, st, WNOHANG) == pid:
+          discard close(master)
+          discard close(slave)
+          check false
+          break
+        if epochTime() > readyDeadline:
+          discard kill(pid, SIGKILL)
+          discard waitpid(pid, st, 0)
+          discard close(master)
+          discard close(slave)
+          check false
+          break
+
+      check seen.contains("READY")
+      discard kill(pid, SIGINT)
+
+      var status: cint
+      var exited = false
+      let deathDeadline = epochTime() + SignalCaseBudgetSec
+      while epochTime() <= deathDeadline:
+        seen.add drainMaster(master, 50)
+        if waitpid(pid, status, WNOHANG) == pid:
+          exited = true
+          break
+      if not exited:
+        discard kill(pid, SIGKILL)
+        discard waitpid(pid, status, 0)
+      check exited
+      check WIFSIGNALED(status)
+      check WTERMSIG(status) == SIGINT
 
       var post: Termios
       check tcGetAttr(slave, addr post) == 0
       check pre.c_lflag == post.c_lflag
       check pre.c_iflag == post.c_iflag
+      discard close(master)
+      discard close(slave)
 
     test "destructor running during exception unwind still restores":
       let (master, slave) = openPtyPair()
