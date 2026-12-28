@@ -241,6 +241,15 @@ proc dispatchCsi(p: var Parser; body: string) =
     if (b and 8) != 0: mods.incl kmAlt
     if (b and 16) != 0: mods.incl kmCtrl
     let isMotion = (b and 32) != 0
+    # Bit 7 marks extra buttons 8-11 (SGR values 128-131). MouseButton
+    # can name only left/middle/right, so those events keep kind,
+    # position and modifiers and report mbNone. Masking with 0x43
+    # dropped bit 7 and aliased 128 onto the left button.
+    if (b and 128) != 0:
+      let kind = if isMotion: mkDrag elif final == 'M': mkDown else: mkUp
+      emitMouse(p, MouseEvent(kind: kind, button: mbNone,
+                              col: col, row: row, mods: mods))
+      return
     let buttonBits = b and 0x43  # bits 0,1,6
     var kind: MouseKind = mkMoved
     var btn: MouseButton = mbNone
@@ -316,6 +325,25 @@ proc dispatchCsi(p: var Parser; body: string) =
   # ---------------------------------------------------------------------
   if final == '~' and params.len >= 1:
     let n = params[0]
+    # xterm modifyOtherKeys: CSI 27 ; modifier ; code ~
+    # `27` is unused in the tilde function-key table, so this used to
+    # fall through as kcUnknown and emit nothing (Ctrl+C vanished).
+    if n == 27:
+      if params.len < 3:
+        return
+      let mods = modsFromMask(params[1])
+      let keyCp = params[2]
+      case keyCp
+      of 13: emitKey(p, keyOf(kcEnter, mods))
+      of 9: emitKey(p, keyOf(kcTab, mods))
+      of 127: emitKey(p, keyOf(kcBackspace, mods))
+      of 27: emitKey(p, keyOf(kcEsc, mods))
+      else:
+        # Printable / Unicode. Missing codes never reach here; an
+        # out-of-range or unmapped code emits nothing and does not raise.
+        if keyCp >= 32 and keyCp < 0x110000:
+          emitKey(p, keyChar(Rune(keyCp), mods))
+      return
     let mods = if params.len >= 2: modsFromMask(params[1]) else: {}
     let code = case n
       of 1, 7: kcHome
@@ -551,17 +579,12 @@ proc feed*(p: var Parser; bytes: openArray[byte]) =
         # ESC <printable> = Alt+<key>. ESC followed by a control char =
         # Alt+Ctrl+<key>.
         if b < 0x20'u8:
-          # Re-dispatch control through the control path with kmAlt added.
-          # Easiest: add Alt to the most recently emitted key, but we
-          # haven't emitted yet. Build a synthetic key instead.
-          if b == 0x09'u8:
-            emitKey(p, keyOf(kcTab, {kmAlt}))
-          elif b == 0x0D'u8:
-            emitKey(p, keyOf(kcEnter, {kmAlt}))
-          elif b == 0x08'u8 or b == 0x7F'u8:
-            emitKey(p, keyOf(kcBackspace, {kmAlt}))
-          else:
-            discard
+          # ESC + C0 is Alt plus whatever the control byte alone emits
+          # (Alt+Ctrl+letter, Alt+Enter for LF, Alt+Tab, ...).
+          let before = p.queue.len
+          dispatchControl(p, b)
+          if p.queue.len > before and p.queue[^1].kind == ekKey:
+            p.queue[^1].key.mods.incl kmAlt
         elif (b and 0x80'u8) == 0'u8:
           emitKey(p, keyChar(Rune(int(b)), {kmAlt}))
         else:
