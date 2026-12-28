@@ -207,6 +207,8 @@ const posixOnlyTestSpecs: seq[TermctlTestSpec] = @[
     binary: "build/test-bin/test_termctl_nested_restore"),
   TermctlTestSpec(source: "tests/test_termctl_restore_every_mode.nim",
     binary: "build/test-bin/test_termctl_restore_every_mode"),
+  TermctlTestSpec(source: "tests/test_termctl_restore_fd_and_signals.nim",
+    binary: "build/test-bin/test_termctl_restore_fd_and_signals"),
   TermctlTestSpec(source: "tests/test_termctl_no_leaks.nim",
     binary: "build/test-bin/test_termctl_no_leaks"),
   # SIGWINCH taken by a worker thread still reaches the self-pipe.
