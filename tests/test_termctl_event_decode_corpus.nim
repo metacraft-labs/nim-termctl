@@ -13,6 +13,9 @@
 ##   * Bracketed paste (\x1b[200~ ... \x1b[201~)
 ##   * Focus events (\x1b[I and \x1b[O)
 ##   * Bare Escape via the `flush()` path
+##   * xterm modifyOtherKeys (`CSI 27 ; modifier ; code ~`)
+##   * Alt+Ctrl via ESC followed by a C0 byte
+##   * SGR mouse buttons 8-11 (bit 7 of the button value)
 ##
 ## All events are compared structurally - no mocks, no parsing of the
 ## byte stream by hand in the test.
@@ -24,6 +27,15 @@ proc parse(s: string): seq[Event] =
   ## Run the parser over `s` and return the queued events.
   var er = newEventReader()
   er.feedString(s)
+  er.parser.flush()
+  result = drain(er)
+
+proc parseOneByteAtATime(s: string): seq[Event] =
+  ## Same as `parse`, but each byte is fed in its own `feed` call so a
+  ## sequence split across reads still has to decode.
+  var er = newEventReader()
+  for i in 0 ..< s.len:
+    er.feedBytes([byte(s[i])])
   er.parser.flush()
   result = drain(er)
 
@@ -175,3 +187,106 @@ suite "L3: event decode corpus":
     check evs.len == 1
     check evs[0].key.code == kcUp
     check evs[0].key.mods == {kmCtrl}
+
+  test "modifyOtherKeys Ctrl+C matches the plain control byte":
+    # CSI 27 ; 5 ; 99 ~  -- the sequence a terminal sends for Ctrl+C
+    # after enableKeyReporting(krmModifyOtherKeys).
+    let bytes = "\x1b[27;5;99~"
+    let want = Event(kind: ekKey, key: charKey('c', {kmCtrl}))
+    check parse(bytes) == @[want]
+    check parseOneByteAtATime(bytes) == @[want]
+    # Plain C0 form of the same key, for the "same event" requirement.
+    check parse("\x03") == @[want]
+
+  test "modifyOtherKeys letters, named keys, space, non-ASCII":
+    proc checkKey(bytes: string; want: KeyEvent) =
+      let wantEv = Event(kind: ekKey, key: want)
+      check parse(bytes) == @[wantEv]
+      check parseOneByteAtATime(bytes) == @[wantEv]
+
+    # Letters (upper and lower) with the xterm modifier mask.
+    checkKey("\x1b[27;5;99~", charKey('c', {kmCtrl}))
+    checkKey("\x1b[27;6;67~", charKey('C', {kmCtrl, kmShift}))
+    checkKey("\x1b[27;3;97~", charKey('a', {kmAlt}))
+    # Enter, Tab, Backspace, Escape.
+    checkKey("\x1b[27;5;13~", namedKey(kcEnter, {kmCtrl}))
+    checkKey("\x1b[27;5;9~", namedKey(kcTab, {kmCtrl}))
+    checkKey("\x1b[27;5;127~", namedKey(kcBackspace, {kmCtrl}))
+    checkKey("\x1b[27;5;27~", namedKey(kcEsc, {kmCtrl}))
+    checkKey("\x1b[27;2;13~", namedKey(kcEnter, {kmShift}))
+    # Space and a non-ASCII code point (U+00E9 LATIN SMALL LETTER E WITH ACUTE).
+    checkKey("\x1b[27;5;32~", charKey(' ', {kmCtrl}))
+    checkKey("\x1b[27;3;233~",
+             KeyEvent(code: kcChar, rune: Rune(0x00E9), mods: {kmAlt},
+                      kind: kkPress, state: 0))
+
+  test "modifyOtherKeys missing or out-of-range code emits nothing":
+    proc checkSilent(bytes: string) =
+      check parse(bytes).len == 0
+      check parseOneByteAtATime(bytes).len == 0
+
+    checkSilent("\x1b[27~")
+    checkSilent("\x1b[27;5~")
+    checkSilent("\x1b[27;5;~")
+    checkSilent("\x1b[27;5;0~")
+    checkSilent("\x1b[27;5;1~")
+    # U+110000 is one past the last Unicode code point.
+    checkSilent("\x1b[27;5;1114112~")
+    # parseInt overflow is swallowed by the CSI parameter reader; the
+    # resulting code is out of range and must not raise.
+    checkSilent("\x1b[27;5;99999999999999999999~")
+
+  test "Alt+Ctrl+letter via ESC followed by a C0 byte":
+    # Ctrl+A alone is 0x01; ESC 0x01 is Alt+Ctrl+A.
+    let bytes = "\x1b\x01"
+    let want = Event(kind: ekKey, key: charKey('a', {kmCtrl, kmAlt}))
+    check parse(bytes) == @[want]
+    check parseOneByteAtATime(bytes) == @[want]
+    check parse("\x01") == @[Event(kind: ekKey, key: charKey('a', {kmCtrl}))]
+
+  test "ESC + C0 matches the control byte plus kmAlt":
+    proc checkEscCtrl(c0: string; plain: KeyEvent) =
+      var want = plain
+      want.mods.incl kmAlt
+      let bytes = "\x1b" & c0
+      let wantEv = Event(kind: ekKey, key: want)
+      check parse(bytes) == @[wantEv]
+      check parseOneByteAtATime(bytes) == @[wantEv]
+      check parse(c0) == @[Event(kind: ekKey, key: plain)]
+
+    checkEscCtrl("\x01", charKey('a', {kmCtrl}))
+    checkEscCtrl("\x03", charKey('c', {kmCtrl}))
+    checkEscCtrl("\x1a", charKey('z', {kmCtrl}))
+    checkEscCtrl("\x00", KeyEvent(code: kcChar, rune: Rune(0), mods: {kmCtrl},
+                                  kind: kkPress, state: 0))
+    # LF is Enter in the control-byte path; ESC LF is Alt+Enter.
+    checkEscCtrl("\x0a", namedKey(kcEnter))
+    # Tab / CR / BS already decoded with kmAlt; keep those events unchanged.
+    checkEscCtrl("\x09", namedKey(kcTab))
+    checkEscCtrl("\x0d", namedKey(kcEnter))
+    checkEscCtrl("\x08", namedKey(kcBackspace))
+
+  test "SGR mouse buttons 8-11 are never reported as left":
+    # MouseButton can name only left, middle and right. Buttons 8-11
+    # (SGR values 128-131) therefore surface as mbNone, keeping kind,
+    # position and modifiers. Dropping the event would hide a press the
+    # rest of the type can still describe.
+    proc checkExtra(bytes: string; kind: MouseKind) =
+      let want = Event(kind: ekMouse, mouse: MouseEvent(
+        kind: kind, button: mbNone, col: 10, row: 5, mods: {}))
+      check parse(bytes) == @[want]
+      check parseOneByteAtATime(bytes) == @[want]
+      let whole = parse(bytes)
+      check whole.len == 1
+      if whole.len == 1:
+        check whole[0].mouse.button != mbLeft
+
+    checkExtra("\x1b[<128;10;5M", mkDown)
+    checkExtra("\x1b[<129;10;5M", mkDown)
+    checkExtra("\x1b[<130;10;5M", mkDown)
+    checkExtra("\x1b[<131;10;5M", mkDown)
+    checkExtra("\x1b[<128;10;5m", mkUp)
+    checkExtra("\x1b[<160;10;5M", mkDrag)  # button 8 + motion bit
+    # Left button is unchanged.
+    check parse("\x1b[<0;10;5M") == @[Event(kind: ekMouse, mouse: MouseEvent(
+      kind: mkDown, button: mbLeft, col: 10, row: 5, mods: {}))]
