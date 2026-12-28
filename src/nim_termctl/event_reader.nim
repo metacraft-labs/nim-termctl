@@ -70,6 +70,14 @@ when not defined(windows):
         heldInput.delete(i)
         return
 
+  proc heldInputPending*(fd: cint = STDIN_FILENO): int =
+    ## Bytes currently held back for `fd`. Tests use this to see whether
+    ## `position()` kept query replies or grew without bound.
+    for i in 0 ..< heldInput.len:
+      if heldInput[i].fd == fd:
+        return heldInput[i].bytes.len
+    0
+
 proc newEventReader*(fd: cint = STDIN_FILENO): EventReader =
   result.parser = initParser()
   result.fd = fd
@@ -97,6 +105,11 @@ proc popKittyKeyboardSeq*(): string = "\x1b[<u"
 when not defined(windows):
 
   type
+    InputReadKind* = enum
+      ## Result of one `readInput` call. `irkWouldBlock` covers `EAGAIN`,
+      ## `EWOULDBLOCK`, and `EINTR`.
+      irkData, irkWouldBlock, irkEof, irkError
+
     ReadKind = enum
       rkData, rkWouldBlock, rkEof, rkError
 
@@ -133,6 +146,17 @@ when not defined(windows):
       markHungUp(er)
       return rkEof
     return rkError
+
+  proc readInput*(er: var EventReader): InputReadKind =
+    ## One `read` on `er.fd`, without `select`. Tests call this on a
+    ## non-blocking descriptor with no data so the `EAGAIN` path is the
+    ## `read` itself, and on a blocking descriptor so a signal can
+    ## interrupt `read` with `EINTR`.
+    case readSomeInto(er)
+    of rkData: irkData
+    of rkWouldBlock: irkWouldBlock
+    of rkEof: irkEof
+    of rkError: irkError
 
   proc drainReady(er: var EventReader): Option[Event] =
     ## Pull whatever is already queued or held, without waiting.

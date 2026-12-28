@@ -4,6 +4,9 @@
 ## with a time limit. Each case runs in a child with a wall-clock
 ## deadline so a hang fails the suite instead of stalling it. The
 ## busy-loop case measures process CPU time, not only elapsed time.
+## EAGAIN and EINTR call `readInput` so the `read` itself is reached.
+## Later cases cover a worker-thread reader, a bounded leftover buffer,
+## and reuse of a descriptor number after `dup2`.
 
 when defined(windows):
   import std/unittest
@@ -20,6 +23,8 @@ else:
     CaseTimeoutMs = 3000
     PollTimeoutMs = 200
     PositionWaitMs = 1500
+    PositionManyWaitMs = 30000
+    PositionManyCount = 1000
 
   proc cpuTimeMs(): int64 =
     var ru: Rusage
@@ -143,6 +148,10 @@ else:
     doAssert pipe(fds) == 0
     setNonblock(fds[0])
     var er = newEventReader(fds[0])
+    # Call `read` itself. `pollEvent` would `select` until timeout and
+    # never enter the EAGAIN path.
+    let kind = readInput(er)
+    doAssert kind == irkWouldBlock, "empty non-blocking read must be EAGAIN, not EOF"
     let noneYet = pollEvent(er, initDuration(milliseconds = 40))
     doAssert noneYet.isNone, "EAGAIN must not look like EOF"
     writeAll(fds[1], "z")
@@ -166,22 +175,16 @@ else:
     doAssert c.isNone
     discard close(fds[0])
 
-  var eintrPipeWrite: cint = -1
-
   proc onUsr1(sig: cint) {.noconv.} =
     discard sig
-    if eintrPipeWrite >= 0:
-      var ch: char = 'k'
-      discard posix.write(eintrPipeWrite, addr ch, 1)
 
   proc casePipeEintr() =
     var fds: array[2, cint]
     doAssert pipe(fds) == 0
-    eintrPipeWrite = fds[1]
     var sa: Sigaction
     sa.sa_handler = onUsr1
     doAssert sigemptyset(sa.sa_mask) == 0
-    sa.sa_flags = 0  # no SA_RESTART: select/read must see EINTR
+    sa.sa_flags = 0  # no SA_RESTART: read must see EINTR
     doAssert sigaction(SIGUSR1, sa, nil) == 0
     let parent = getpid()
     let pid = fork()
@@ -191,14 +194,18 @@ else:
       discard kill(parent, SIGUSR1)
       quit(0)
     var er = newEventReader(fds[0])
-    let ev = pollEvent(er, initDuration(milliseconds = 500))
+    # Blocking `read` with no data: the signal interrupts `read`, not
+    # `select`. EINTR must not look like hang-up.
+    let kind = readInput(er)
     var status: cint
     discard waitpid(pid, status, 0)
+    doAssert kind == irkWouldBlock, "EINTR on read must be retryable, not EOF"
+    writeAll(fds[1], "k")
+    let ev = pollEvent(er, initDuration(milliseconds = PollTimeoutMs))
     doAssert ev.isSome, "EINTR must not drop the later key or look like EOF"
     doAssert ev.get().key.rune == Rune('k')
     discard close(fds[0])
     discard close(fds[1])
-    eintrPipeWrite = -1
 
   # -----------------------------------------------------------------------
   # Pseudo-terminal hang-up
@@ -323,6 +330,118 @@ else:
     doAssert not waited.timedOut, "position() / leftover-key read hung"
     doAssert childSucceeded(waited), "typed keys around the report were lost or position failed"
 
+  proc replyUntilChildDone(master: cint; pid: Pid; timeoutMs: int): tuple[exited, timedOut: bool; status: cint] =
+    ## Answer every `CSI 6 n` / `CSI c` pair until `pid` exits.
+    let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    var pending = ""
+    var status: cint = 0
+    var buf: array[256, char]
+    while getMonoTime() < deadline:
+      let w = waitpid(pid, status, WNOHANG)
+      if w == pid:
+        return (true, false, status)
+      var pfd = TPollfd(fd: master, events: POLLIN, revents: 0)
+      let rc = posix.poll(addr pfd, Tnfds(1), cint(20))
+      if rc > 0 and (pfd.revents and POLLIN) != 0:
+        let n = posix.read(master, addr buf[0], buf.len)
+        if n > 0:
+          for i in 0 ..< int(n):
+            pending.add buf[i]
+          while pending.contains("\x1b[6n"):
+            let at = pending.find("\x1b[6n")
+            pending = pending[at + 4 .. ^1]
+            writeAll(master, "\x1b[5;3R\x1b[?1;2c")
+        elif n == 0:
+          break
+    discard kill(pid, SIGKILL)
+    discard waitpid(pid, status, 0)
+    (false, true, status)
+
+  proc casePositionThousandTimesBounded() =
+    let (master, slave) = openPtyPair()
+    let pid = fork()
+    doAssert pid >= 0
+    if pid == 0:
+      discard close(master)
+      discard dup2(slave, STDIN_FILENO)
+      discard dup2(slave, STDOUT_FILENO)
+      var raw = enableRawMode()
+      for i in 0 ..< PositionManyCount:
+        let pos = position()
+        doAssert pos.col == 2 and pos.row == 4, "got col=" & $pos.col & " row=" & $pos.row
+      let held = heldInputPending()
+      doAssert held == 0, "position() kept " & $held & " bytes after " &
+        $PositionManyCount & " queries with no poll"
+      disableRawMode(raw)
+      quit(0)
+    discard close(slave)
+    let waited = replyUntilChildDone(master, pid, PositionManyWaitMs)
+    discard close(master)
+    doAssert not waited.timedOut, "1000 position() calls hung"
+    doAssert childSucceeded(waited), "held input grew or position() failed"
+
+  proc caseDup2DoesNotDeliverOldTerminalKeys() =
+    let oldTerm = openPtyPair()
+    let newTerm = openPtyPair()
+    let pid = fork()
+    doAssert pid >= 0
+    if pid == 0:
+      discard close(oldTerm.master)
+      discard close(newTerm.master)
+      discard dup2(oldTerm.slave, STDIN_FILENO)
+      discard dup2(oldTerm.slave, STDOUT_FILENO)
+      var rawOld = enableRawMode()
+      var rawNew = enableRawMode(newTerm.slave)
+      let pos = position()
+      doAssert pos.col == 2 and pos.row == 4, "got col=" & $pos.col & " row=" & $pos.row
+      # Replace fd 0 with a different terminal. Held input keyed only by
+      # the descriptor number would still belong to the old pty.
+      doAssert dup2(newTerm.slave, STDIN_FILENO) >= 0
+      var er = newEventReader()
+      let ev = pollEvent(er, initDuration(milliseconds = 400))
+      doAssert ev.isSome, "new terminal key must be delivered"
+      doAssert ev.get().kind == ekKey
+      doAssert ev.get().key.rune == Rune('z'),
+        "reader received the old terminal's key after dup2"
+      disableRawMode(rawNew)
+      disableRawMode(rawOld)
+      quit(0)
+    discard close(oldTerm.slave)
+    discard close(newTerm.slave)
+    let query = drainMaster(oldTerm.master, 800)
+    doAssert query.contains("\x1b[6n"), "position() did not send CSI 6n"
+    writeAll(oldTerm.master, "q\x1b[5;3R")
+    if query.contains("\x1b[c"):
+      writeAll(oldTerm.master, "\x1b[?1;2c")
+    writeAll(newTerm.master, "z")
+    let waited = waitChild(pid, PositionWaitMs)
+    discard close(oldTerm.master)
+    discard close(newTerm.master)
+    doAssert not waited.timedOut, "dup2 descriptor-reuse case hung"
+    doAssert childSucceeded(waited), "new reader received the old terminal's keys"
+
+  when compileOption("threads"):
+    var workerSawKey: bool
+
+    proc workerOwnsReader() {.thread.} =
+      var fds: array[2, cint]
+      if pipe(fds) != 0:
+        return
+      writeAll(fds[1], "w")
+      discard close(fds[1])
+      var er = newEventReader(fds[0])
+      let ev = pollEvent(er, initDuration(milliseconds = PollTimeoutMs))
+      workerSawKey = ev.isSome and ev.get().kind == ekKey and
+        ev.get().key.rune == Rune('w')
+      discard close(fds[0])
+
+    proc caseWorkerThreadOwnReader() =
+      workerSawKey = false
+      var th: Thread[void]
+      createThread(th, workerOwnsReader)
+      joinThread(th)
+      doAssert workerSawKey, "worker thread reader did not deliver its key"
+
   suite "end of input on a pipe":
     test "pending bytes then pollEvent returns none without spinning":
       check childSucceeded(runChild(casePipeDeliversThenIdle))
@@ -358,3 +477,16 @@ else:
 
     test "keys typed around the report stay available in order":
       check childSucceeded(runChild(casePositionKeepsTypedKeys))
+
+
+    test "thousand position() calls leave the held buffer empty":
+      casePositionThousandTimesBounded()
+
+    test "dup2 of another terminal does not deliver the old keys":
+      check childSucceeded(runChild(caseDup2DoesNotDeliverOldTerminalKeys))
+
+  when compileOption("threads"):
+    suite "EventReader on a worker thread":
+      test "worker compiles and reads from its own reader":
+        caseWorkerThreadOwnReader()
+        check workerSawKey
